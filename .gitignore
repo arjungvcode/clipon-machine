@@ -1,0 +1,6 @@
+firmware/monitor/config.h
+firmware/monitor/secrets.h
+server/.env
+*.db
+__pycache__/
+core_test
