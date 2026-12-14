@@ -1,0 +1,403 @@
+** Drc report for /home/claude/clipon-machine/hardware/v2/clipon-v2.kicad_pcb **
+** Created on 2026-12-15 01:59:07 **
+
+** Found 56 DRC violations **
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; Severity: warning
+    @(153.0000 mm, 136.5700 mm): Reference 'R12'
+    @(152.7627 mm, 136.1225 mm): Line on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; Severity: warning
+    @(152.5225 mm, 130.7373 mm): Line on F.Silkscreen
+    @(152.7700 mm, 130.5000 mm): Reference 'R7'
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; Severity: warning
+    @(111.8225 mm, 117.7373 mm): Line on F.Silkscreen
+    @(112.0700 mm, 117.5000 mm): Reference 'R1'
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; Severity: warning
+    @(118.5200 mm, 103.6000 mm): Reference 'C6'
+    @(118.5225 mm, 103.8373 mm): Line on F.Silkscreen
+[silk_overlap]: Silkscreen overlap
+    Rule: board setup constraints silk; Severity: warning
+    @(116.5700 mm, 103.6000 mm): Reference 'R8'
+    @(116.5100 mm, 103.7406 mm): Line on F.Silkscreen
+[silk_over_copper]: Silkscreen clipped by solder mask
+    Local override; Severity: warning
+    @(120.7700 mm, 103.6000 mm): Reference 'C7'
+[silk_over_copper]: Silkscreen clipped by solder mask
+    Local override; Severity: warning
+    @(153.0000 mm, 136.5700 mm): Reference 'R12'
+[silk_over_copper]: Silkscreen clipped by solder mask
+    Local override; Severity: warning
+    @(118.5200 mm, 103.6000 mm): Reference 'C6'
+[silk_over_copper]: Silkscreen clipped by solder mask
+    Local override; Severity: warning
+    @(116.5700 mm, 103.6000 mm): Reference 'R8'
+[silk_over_copper]: Silkscreen clipped by solder mask
+    Local override; Severity: warning
+    @(152.7700 mm, 130.5000 mm): Reference 'R7'
+[silk_over_copper]: Silkscreen clipped by solder mask
+    Local override; Severity: warning
+    @(116.6000 mm, 114.5700 mm): Reference 'FB1'
+[silk_over_copper]: Silkscreen clipped by solder mask
+    Local override; Severity: warning
+    @(112.0700 mm, 117.5000 mm): Reference 'R1'
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(122.2000 mm, 103.6000 mm): Footprint C7
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(153.0000 mm, 138.0000 mm): Footprint R12
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(153.0000 mm, 135.6000 mm): Footprint R11
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(150.0000 mm, 117.0000 mm): Footprint SW2
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(144.5000 mm, 124.0000 mm): Footprint R15
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(162.0000 mm, 146.0000 mm): Footprint H4
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(123.2000 mm, 127.0000 mm): Footprint C4
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(120.2000 mm, 103.6000 mm): Footprint C6
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(120.2000 mm, 117.5000 mm): Footprint R4
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(133.0000 mm, 137.2000 mm): Footprint U4
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(130.8000 mm, 127.0000 mm): Footprint C5
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(111.3000 mm, 117.5000 mm): Footprint R2
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(108.6000 mm, 130.0000 mm): Footprint J3
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(111.5000 mm, 109.0000 mm): Footprint SW1
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(115.0000 mm, 122.0000 mm): Footprint C1
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(111.0000 mm, 122.0000 mm): Footprint C10
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(118.0000 mm, 103.6000 mm): Footprint R8
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(148.5000 mm, 124.0000 mm): Footprint D3
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(133.0000 mm, 145.6000 mm): Footprint J1
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(157.0000 mm, 135.0000 mm): Footprint C3
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(138.0000 mm, 138.2000 mm): Footprint R10
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(122.6000 mm, 113.0000 mm): Footprint C2
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(117.5000 mm, 124.0000 mm): Footprint R3
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(152.0000 mm, 130.5000 mm): Footprint R6
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(127.0000 mm, 127.0000 mm): Footprint U3
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(128.0000 mm, 138.2000 mm): Footprint R9
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(154.2000 mm, 130.5000 mm): Footprint R7
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(161.0000 mm, 126.5000 mm): Footprint J2
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(116.6000 mm, 116.0000 mm): Footprint FB1
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(104.0000 mm, 146.0000 mm): Footprint H3
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(113.6000 mm, 113.6000 mm): Footprint C11
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(116.0000 mm, 103.6000 mm): Footprint C8
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(125.0000 mm, 133.0000 mm): Footprint F1
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(134.0000 mm, 106.7500 mm): Footprint U1
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(119.0000 mm, 113.0000 mm): Footprint D1
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(115.0000 mm, 141.5000 mm): Footprint C9
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(113.5000 mm, 117.5000 mm): Footprint R1
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(104.0000 mm, 104.0000 mm): Footprint H1
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(124.0000 mm, 144.0000 mm): Footprint D4
+[lib_footprint_issues]: The current configuration does not include the library ''.
+    Local override; Severity: warning
+    @(162.0000 mm, 104.0000 mm): Footprint H2
+[silk_edge_clearance]: Silkscreen clipped by board edge
+    Rule: board setup constraints silk; Severity: warning
+    @(100.0000 mm, 100.0000 mm): Line on Edge.Cuts
+    @(124.8000 mm, 93.8500 mm): Line on F.Silkscreen
+[silk_edge_clearance]: Silkscreen clipped by board edge
+    Rule: board setup constraints silk; Severity: warning
+    @(100.0000 mm, 100.0000 mm): Line on Edge.Cuts
+    @(143.2000 mm, 93.8500 mm): Line on F.Silkscreen
+[silk_edge_clearance]: Silkscreen clipped by board edge
+    Rule: board setup constraints silk; Severity: warning
+    @(100.0000 mm, 100.0000 mm): Line on Edge.Cuts
+    @(104.0000 mm, 99.8000 mm): Reference 'H1'
+[silk_edge_clearance]: Silkscreen clipped by board edge
+    Rule: board setup constraints silk; Severity: warning
+    @(100.0000 mm, 100.0000 mm): Line on Edge.Cuts
+    @(162.0000 mm, 99.8000 mm): Reference 'H2'
+
+** Found 54 unconnected pads **
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(130.5500 mm, 141.5550 mm): Pad A4 [VBUS] of J1 on F.Cu
+    @(135.4500 mm, 141.5550 mm): Pad A9 [VBUS] of J1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(125.0000 mm, 134.4000 mm): Pad 1 [VBUS] of F1 on F.Cu
+    @(130.5500 mm, 141.5550 mm): Pad A4 [VBUS] of J1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(128.0000 mm, 139.0250 mm): Pad 1 [CC1] of R9 on F.Cu
+    @(131.7500 mm, 141.5550 mm): Pad A5 [CC1] of J1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(132.7500 mm, 141.5550 mm): Pad A6 [USB_CONN_DP] of J1 on F.Cu
+    @(133.7500 mm, 141.5550 mm): Pad B6 [USB_CONN_DP] of J1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(131.8625 mm, 136.2500 mm): Pad 1 [USB_CONN_DP] of U4 on F.Cu
+    @(132.7500 mm, 141.5550 mm): Pad A6 [USB_CONN_DP] of J1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(132.2500 mm, 141.5550 mm): Pad B7 [USB_CONN_DM] of J1 on F.Cu
+    @(133.2500 mm, 141.5550 mm): Pad A7 [USB_CONN_DM] of J1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(131.8625 mm, 138.1500 mm): Pad 3 [USB_CONN_DM] of U4 on F.Cu
+    @(132.2500 mm, 141.5550 mm): Pad B7 [USB_CONN_DM] of J1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(134.7500 mm, 141.5550 mm): Pad B5 [CC2] of J1 on F.Cu
+    @(138.0000 mm, 139.0250 mm): Pad 1 [CC2] of R10 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(125.2500 mm, 116.7300 mm): Pad 13 [USB_DM] of U1 on F.Cu
+    @(134.1375 mm, 138.1500 mm): Pad 4 [USB_DM] of U4 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(125.8625 mm, 127.9500 mm): Pad 3 [+5V] of U3 on F.Cu
+    @(125.8625 mm, 126.0500 mm): Pad 1 [+5V] of U3 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(125.8625 mm, 127.9500 mm): Pad 3 [+5V] of U3 on F.Cu
+    @(123.2000 mm, 127.9500 mm): Pad 1 [+5V] of C4 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(125.0000 mm, 131.6000 mm): Pad 2 [+5V] of F1 on F.Cu
+    @(125.8625 mm, 127.9500 mm): Pad 3 [+5V] of U3 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(125.0000 mm, 131.6000 mm): Pad 2 [+5V] of F1 on F.Cu
+    @(134.1375 mm, 137.2000 mm): Pad 5 [+5V] of U4 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(111.7500 mm, 141.5000 mm): Pad 1 [+5V] of C9 on F.Cu
+    @(124.0000 mm, 146.1500 mm): Pad 1 [+5V] of D4 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(124.0000 mm, 146.1500 mm): Pad 1 [+5V] of D4 on F.Cu
+    @(134.1375 mm, 137.2000 mm): Pad 5 [+5V] of U4 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(125.2500 mm, 118.0000 mm): Pad 14 [USB_DP] of U1 on F.Cu
+    @(134.1375 mm, 136.2500 mm): Pad 6 [USB_DP] of U4 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(120.2000 mm, 104.5500 mm): Pad 1 [+3V3] of C6 on F.Cu
+    @(122.2000 mm, 104.3750 mm): Pad 1 [+3V3] of C7 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(152.0000 mm, 131.3250 mm): Pad 1 [+3V3] of R6 on F.Cu
+    @(154.2000 mm, 131.3250 mm): Pad 1 [+3V3] of R7 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(120.2000 mm, 104.5500 mm): Pad 1 [+3V3] of C6 on F.Cu
+    @(118.0000 mm, 104.4250 mm): Pad 1 [+3V3] of R8 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(118.0625 mm, 113.9500 mm): Pad 2 [+3V3] of D1 on F.Cu
+    @(115.8125 mm, 116.0000 mm): Pad 1 [+3V3] of FB1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(128.1375 mm, 126.0500 mm): Pad 5 [+3V3] of U3 on F.Cu
+    @(130.8000 mm, 127.9500 mm): Pad 1 [+3V3] of C5 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(122.2000 mm, 104.3750 mm): Pad 1 [+3V3] of C7 on F.Cu
+    @(125.2500 mm, 102.7600 mm): Pad 2 [+3V3] of U1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(157.0000 mm, 135.7750 mm): Pad 1 [+3V3] of C3 on F.Cu
+    @(154.2000 mm, 131.3250 mm): Pad 1 [+3V3] of R7 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(161.0000 mm, 126.5000 mm): PTH pad 1 [+3V3] of J2
+    @(154.2000 mm, 131.3250 mm): Pad 1 [+3V3] of R7 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(118.0000 mm, 104.4250 mm): Pad 1 [+3V3] of R8 on F.Cu
+    @(118.0625 mm, 113.9500 mm): Pad 2 [+3V3] of D1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(118.0625 mm, 113.9500 mm): Pad 2 [+3V3] of D1 on F.Cu
+    @(128.1375 mm, 126.0500 mm): Pad 5 [+3V3] of U3 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(152.0000 mm, 131.3250 mm): Pad 1 [+3V3] of R6 on F.Cu
+    @(130.8000 mm, 127.9500 mm): Pad 1 [+3V3] of C5 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(113.6000 mm, 114.3750 mm): Pad 1 [3V3_ANA] of C11 on F.Cu
+    @(113.5000 mm, 118.3250 mm): Pad 1 [3V3_ANA] of R1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(117.3875 mm, 116.0000 mm): Pad 2 [3V3_ANA] of FB1 on F.Cu
+    @(113.6000 mm, 114.3750 mm): Pad 1 [3V3_ANA] of C11 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(118.0000 mm, 102.7750 mm): Pad 2 [EN] of R8 on F.Cu
+    @(116.0000 mm, 104.3750 mm): Pad 1 [EN] of C8 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(114.5000 mm, 107.1250 mm): Pad 1 [EN] of SW1 on F.Cu
+    @(116.0000 mm, 104.3750 mm): Pad 1 [EN] of C8 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(108.5000 mm, 107.1250 mm): Pad 1 [EN] of SW1 on F.Cu
+    @(114.5000 mm, 107.1250 mm): Pad 1 [EN] of SW1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(125.2500 mm, 104.0300 mm): Pad 3 [EN] of U1 on F.Cu
+    @(118.0000 mm, 102.7750 mm): Pad 2 [EN] of R8 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(122.6000 mm, 113.7750 mm): Pad 1 [CT_ADC] of C2 on F.Cu
+    @(119.9375 mm, 113.0000 mm): Pad 3 [CT_ADC] of D1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(121.0250 mm, 117.5000 mm): Pad 2 [CT_ADC] of R4 on F.Cu
+    @(122.6000 mm, 113.7750 mm): Pad 1 [CT_ADC] of C2 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(122.6000 mm, 113.7750 mm): Pad 1 [CT_ADC] of C2 on F.Cu
+    @(125.2500 mm, 105.3000 mm): Pad 4 [CT_ADC] of U1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(152.1750 mm, 135.6000 mm): Pad 1 [SDA] of R11 on F.Cu
+    @(152.0000 mm, 129.6750 mm): Pad 2 [SDA] of R6 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(152.0000 mm, 129.6750 mm): Pad 2 [SDA] of R6 on F.Cu
+    @(125.2500 mm, 115.4600 mm): Pad 12 [SDA] of U1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(152.1750 mm, 138.0000 mm): Pad 1 [SCL] of R12 on F.Cu
+    @(154.2000 mm, 129.6750 mm): Pad 2 [SCL] of R7 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(154.2000 mm, 129.6750 mm): Pad 2 [SCL] of R7 on F.Cu
+    @(129.5550 mm, 119.2500 mm): Pad 17 [SCL] of U1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(137.1750 mm, 119.2500 mm): Pad 23 [LED] of U1 on F.Cu
+    @(143.6750 mm, 124.0000 mm): Pad 1 [LED] of R15 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(147.0000 mm, 115.1250 mm): Pad 1 [BOOT] of SW2 on F.Cu
+    @(142.7500 mm, 118.0000 mm): Pad 27 [BOOT] of U1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(153.0000 mm, 115.1250 mm): Pad 1 [BOOT] of SW2 on F.Cu
+    @(147.0000 mm, 115.1250 mm): Pad 1 [BOOT] of SW2 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(145.3250 mm, 124.0000 mm): Pad 2 [LED_A] of R15 on F.Cu
+    @(147.7125 mm, 124.0000 mm): Pad 2 [LED_A] of D3 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(113.5000 mm, 116.6750 mm): Pad 2 [CT_BIAS] of R1 on F.Cu
+    @(111.3000 mm, 118.3250 mm): Pad 1 [CT_BIAS] of R2 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(117.5000 mm, 123.1750 mm): Pad 2 [CT_BIAS] of R3 on F.Cu
+    @(114.0500 mm, 122.0000 mm): Pad 1 [CT_BIAS] of C1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(110.2250 mm, 122.0000 mm): Pad 1 [CT_BIAS] of C10 on F.Cu
+    @(114.0500 mm, 122.0000 mm): Pad 1 [CT_BIAS] of C1 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(111.3000 mm, 118.3250 mm): Pad 1 [CT_BIAS] of R2 on F.Cu
+    @(110.2250 mm, 122.0000 mm): Pad 1 [CT_BIAS] of C10 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(105.4250 mm, 126.7500 mm): Pad R2 [CT_BIAS] of J3 on F.Cu
+    @(110.2250 mm, 122.0000 mm): Pad 1 [CT_BIAS] of C10 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(105.4250 mm, 126.7500 mm): Pad R2 [CT_BIAS] of J3 on F.Cu
+    @(113.5250 mm, 133.2500 mm): Pad S [CT_BIAS] of J3 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(112.4250 mm, 126.7500 mm): Pad T [CT_SIG] of J3 on F.Cu
+    @(117.5000 mm, 124.8250 mm): Pad 1 [CT_SIG] of R3 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(117.5000 mm, 124.8250 mm): Pad 1 [CT_SIG] of R3 on F.Cu
+    @(119.3750 mm, 117.5000 mm): Pad 1 [CT_SIG] of R4 on F.Cu
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(153.8250 mm, 135.6000 mm): Pad 2 [ACC_SDA] of R11 on F.Cu
+    @(161.0000 mm, 121.5000 mm): PTH pad 3 [ACC_SDA] of J2
+[unconnected_items]: Missing connection between items
+    Local override; Severity: error
+    @(153.8250 mm, 138.0000 mm): Pad 2 [ACC_SCL] of R12 on F.Cu
+    @(161.0000 mm, 119.0000 mm): PTH pad 4 [ACC_SCL] of J2
+
+** Found 0 Footprint errors **
+
+** End of Report **

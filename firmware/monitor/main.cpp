@@ -1,460 +1,460 @@
-// Clip-on machine monitor firmware for ESP32-S3 (Arduino core 2.0.9).
+// Clip-on machine monitor firmware for ESP32-S3 (Arduino core 2.0.x / 3.x).
 // Board in Arduino IDE: "ESP32S3 Dev Module". Serial monitor: 115200 baud.
 //
-// Setup:  copy config.example.h -> config.h  and  secrets.example.h -> secrets.h
-// Serial commands (see docs/BUILD.md): status, cal idle, cal work, cal base,
-//                                      cal clear
+// No source edits are needed to deploy: on first boot (or with BOOT held for
+// 3 s at power-up) the monitor opens a setup Wi-Fi network. See
+// docs/DAY1_BRINGUP.md. Serial commands: type "help".
 
 #include <Arduino.h>
-#include <HTTPClient.h>
 #include <Preferences.h>
-#include <SPI.h>
-#include <WiFi.h>
-#include <WiFiClientSecure.h>
-#include <Wire.h>
-#include <esp_random.h>
 
+#include "app.h"
+#include "hal.h"
+#include "hw_config.h"
 #include "monitor_core.h"
-#include "config.h"
-#include "secrets.h"
 
 using namespace mon;
 
-// ---------- ADXL345 over SPI ----------
-namespace adxl {
-SPISettings spi(ADXL_SPI_HZ, MSBFIRST, SPI_MODE3);
-constexpr float MG_PER_LSB = 3.9f;  // full-resolution mode
+static Settings settings;
 
-void write(uint8_t reg, uint8_t val) {
-  SPI.beginTransaction(spi);
-  digitalWrite(PIN_ADXL_CS, LOW);
-  SPI.transfer(reg);
-  SPI.transfer(val);
-  digitalWrite(PIN_ADXL_CS, HIGH);
-  SPI.endTransaction();
-}
+// ---------- calibration (NVS namespace "cal") ----------
+struct Calibration {
+  uint32_t version = 2;
+  bool calibrated = false;
+  Thresholds th;
+  float gravity[3] = {0, 0, 0};
+  float baseline[BANDS] = {0, 0, 0, 0};
+  CalStats off, idle, active;
+};
+static Calibration cal;
+static Preferences calPrefs;
 
-uint8_t read(uint8_t reg) {
-  SPI.beginTransaction(spi);
-  digitalWrite(PIN_ADXL_CS, LOW);
-  SPI.transfer(reg | 0x80);
-  const uint8_t v = SPI.transfer(0);
-  digitalWrite(PIN_ADXL_CS, HIGH);
-  SPI.endTransaction();
-  return v;
-}
-
-void readXYZ(int16_t out[3]) {
-  uint8_t b[6];
-  SPI.beginTransaction(spi);
-  digitalWrite(PIN_ADXL_CS, LOW);
-  SPI.transfer(0x32 | 0xC0);  // read, multi-byte
-  for (auto& v : b) v = SPI.transfer(0);
-  digitalWrite(PIN_ADXL_CS, HIGH);
-  SPI.endTransaction();
-  for (int i = 0; i < 3; i++) out[i] = (int16_t)(b[2 * i] | (b[2 * i + 1] << 8));
-  delayMicroseconds(5);  // FIFO needs this before the next read
-}
-
-bool begin() {
-  if (read(0x00) != 0xE5) return false;  // device ID
-  write(0x2D, 0x00);                     // standby while configuring
-  write(0x2C, 0x0E);                     // 1600 samples/s
-  write(0x31, 0x0B);                     // full resolution, +-16 g
-  write(0x38, 0x00);                     // FIFO bypass (clears it)
-  write(0x38, 0x80);                     // FIFO stream mode
-  write(0x2D, 0x08);                     // measure
-  return true;
-}
-}  // namespace adxl
-
-constexpr float VIB_HZ = 1600.0f;
-
-static float axisBuf[3][FFT_N];
-static float fftRe[FFT_N], fftIm[FFT_N], powerBuf[FFT_N / 2];
-
-// Fills one window. Returns false if the sensor is missing, stuck or overran.
-bool captureVibration(Spectrum& out, float gravity[3]) {
-  if (!adxl::begin()) return false;
-  int n = 0, skip = 8;  // drop the first samples while the sensor settles
-  int16_t raw[3];
-  bool varied = false;
-  int16_t first[3] = {0, 0, 0};
-  const uint32_t start = millis();
-  while (n < FFT_N) {
-    if (millis() - start > 1500) return false;
-    int avail = adxl::read(0x39) & 0x3F;
-    if (avail >= 32) return false;  // fell behind: window has a gap
-    while (avail-- > 0 && n < FFT_N) {
-      adxl::readXYZ(raw);
-      if (skip > 0) { skip--; continue; }
-      if (n == 0) memcpy(first, raw, sizeof(first));
-      else if (memcmp(first, raw, sizeof(first)) != 0) varied = true;
-      for (int a = 0; a < 3; a++) axisBuf[a][n] = raw[a] * adxl::MG_PER_LSB;
-      n++;
-    }
+static void saveCal() { calPrefs.putBytes("cal", &cal, sizeof(cal)); }
+static void loadCal() {
+  Calibration c;
+  if (calPrefs.getBytesLength("cal") == sizeof(c)) {
+    calPrefs.getBytes("cal", &c, sizeof(c));
+    if (c.version == 2) cal = c;
   }
-  if (!varied) return false;  // identical samples = broken wiring
+}
+
+// ---------- shared with the network task ----------
+static SemaphoreHandle_t lock;
+static RingBuffer<Record, OUTBOX_LEN> outbox;
+static Snapshot snap = {};
+static char pendingCmd[20] = "";
+
+bool outboxFront(Record& out) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  const bool ok = outbox.front(out);
+  xSemaphoreGive(lock);
+  return ok;
+}
+
+void outboxPop(uint32_t seq) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  Record r;
+  // The oldest may have been dropped while it was being sent.
+  if (outbox.front(r) && r.seq == seq) outbox.pop();
+  xSemaphoreGive(lock);
+}
+
+Snapshot snapshot() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  Snapshot s = snap;
+  s.queued = outbox.size();
+  s.dropped = outbox.dropped();
+  xSemaphoreGive(lock);
+  return s;
+}
+
+void postCommand(const char* cmd) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  strlcpy(pendingCmd, cmd, sizeof(pendingCmd));
+  xSemaphoreGive(lock);
+}
+
+// ---------- sensing ----------
+constexpr int CT_SAMPLES = 800;  // 200 ms at 4 kHz: 10 cycles at 50 Hz, 12 at 60 Hz
+static uint16_t ctBuf[CT_SAMPLES];
+static float ax[FFT_N], ay[FFT_N], az[FFT_N];
+static float fftRe[FFT_N], fftIm[FFT_N], powerBuf[FFT_N / 2];
+static hal::AccelInfo accel;
+
+struct Vibration {
+  bool ok, stuck, overrun;
+  Spectrum spec;
+  float gravity[3];
+};
+
+static Vibration captureVibration() {
+  Vibration v = {};
+  if (accel.sample_hz <= 0) {
+    accel = hal::accelProbe();  // try again: cable may have been plugged in
+    if (accel.sample_hz <= 0) return v;
+  }
+  if (!hal::accelRead(ax, ay, az, FFT_N, v.overrun)) {
+    accel.sample_hz = 0;  // re-probe next time
+    return v;
+  }
+  bool varied = false;
+  for (int i = 1; i < FFT_N && !varied; i++)
+    varied = ax[i] != ax[0] || ay[i] != ay[0] || az[i] != az[0];
+  v.stuck = !varied;
+  float* axes[3] = {ax, ay, az};
   memset(powerBuf, 0, sizeof(powerBuf));
   for (int a = 0; a < 3; a++) {
     double sum = 0;
-    for (int i = 0; i < FFT_N; i++) sum += axisBuf[a][i];
-    gravity[a] = sum / FFT_N;
-    addAxisPower(axisBuf[a], fftRe, fftIm, powerBuf);
+    for (int i = 0; i < FFT_N; i++) sum += axes[a][i];
+    v.gravity[a] = sum / FFT_N;
+    addAxisPower(axes[a], fftRe, fftIm, powerBuf);
   }
-  out = summarise(powerBuf, VIB_HZ);
-  return true;
+  v.spec = summarise(powerBuf, accel.sample_hz);
+  v.ok = !v.stuck;
+  return v;
 }
 
-// ---------- current ----------
-bool ctOverrange = false;  // signal too large to measure correctly
+// ---------- state ----------
+static StateDetector detector(ACTIVE_HOLD_MS, MISMATCH_MS);
+static InrushFilter inrush(INRUSH_SETTLE_MS);
+static DetachDetector detach(MAX_TILT_DEG, MAX_TILT_DEG - 5);
+static AnomalyDetector anomaly(ANOMALY_RATIO, ANOMALY_WINDOWS);
+static CalSession calRun;
+static Record acc = {};
+static float activeAmpsSum = 0, activeMgSum = 0;
+static int activeN = 0;
+static uint32_t lastMs, lastReportMs, seqNo = 0;
+static char calMessage[96] = "not calibrated";
+static uint8_t calDone = 0;  // bit per finished step in this session
 
-#if HW_PCB_V2
-namespace ads {
-constexpr int ADDR = 0x48;
-// AIN0 minus AIN1, +-2.048 V, continuous, 860 samples/s, comparator off
-constexpr uint16_t CONFIG = 0x84E3;
-constexpr float MV_PER_LSB = 0.0625f;
-
-bool write(uint8_t reg, uint16_t val) {
-  Wire.beginTransmission(ADDR);
-  Wire.write(reg);
-  Wire.write((uint8_t)(val >> 8));
-  Wire.write((uint8_t)val);
-  return Wire.endTransmission() == 0;
+static void setCalMessage(const char* m) {
+  strlcpy(calMessage, m, sizeof(calMessage));
+  Serial.printf("Calibration: %s\n", m);
 }
 
-bool read(uint8_t reg, uint16_t& out) {
-  Wire.beginTransmission(ADDR);
-  Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(ADDR, 2) != 2) return false;
-  const uint8_t hi = Wire.read();
-  const uint8_t lo = Wire.read();
-  out = (uint16_t)((hi << 8) | lo);
-  return true;
-}
-}  // namespace ads
-
-constexpr int CT_SAMPLES = 172;  // 200 ms at 860/s = 10 cycles at 50 Hz
-static float ctBuf[CT_SAMPLES];
-
-// ok is false if the ADC does not answer or the input has a DC offset.
-CurrentReading captureCurrent(bool& ok) {
-  ok = false;
-  ctOverrange = false;
-  uint16_t raw;
-  // Writing the config every time also recovers from a brown-out of the ADC.
-  if (!ads::write(0x01, ads::CONFIG) || !ads::read(0x01, raw) ||
-      (raw & 0x7FFF) != (ads::CONFIG & 0x7FFF)) {
-    return {0, 0};
-  }
-  delay(3);  // first conversion
-  uint32_t next = micros();
-  for (int i = 0; i < CT_SAMPLES; i++) {
-    if (!ads::read(0x00, raw)) return {0, 0};
-    ctBuf[i] = (int16_t)raw * ads::MV_PER_LSB;
-    // Beyond this the CT input reaches the supply rails and clips.
-    if (fabsf(ctBuf[i]) > 1650.0f) ctOverrange = true;
-    next += 1163;
-    while ((int32_t)(micros() - next) < 0) {}
-  }
-  const CurrentReading r = rmsCurrent(ctBuf, CT_SAMPLES, CT_AMPS_PER_VOLT, CT_NOISE_AMPS);
-  ok = fabsf(r.mean_mv) < 100;
-  return r;
-}
-#else
-constexpr int CT_SAMPLES = 800;  // 200 ms at 4 kHz = 10 cycles at 50 Hz
-static uint16_t ctBuf[CT_SAMPLES];
-
-// ok is false if the bias is far from mid-rail (CT plug or bias resistors wrong).
-CurrentReading captureCurrent(bool& ok) {
-  uint32_t next = micros();
-  for (int i = 0; i < CT_SAMPLES; i++) {
-    ctBuf[i] = analogReadMilliVolts(PIN_CT);
-    next += 250;
-    while ((int32_t)(micros() - next) < 0) {}
-  }
-  const CurrentReading r = rmsCurrent(ctBuf, CT_SAMPLES, CT_AMPS_PER_VOLT, CT_NOISE_AMPS);
-  ok = r.mean_mv > 1350 && r.mean_mv < 1950;
-  return r;
-}
-#endif
-
-// ---------- calibration (stored in flash) ----------
-struct Calibration {
-  Thresholds th;
-  float idle_mg = 0, work_mg = 0, idle_amps = 0, work_amps = 0;
-  float baseline[BANDS] = {0, 0, 0, 0};
-  float gravity[3] = {0, 0, 0};
-};
-Calibration cal;
-Preferences prefs;
-
-void saveCal() { prefs.putBytes("cal", &cal, sizeof(cal)); }
-
-void loadCal() {
-  if (prefs.getBytesLength("cal") == sizeof(cal)) {
-    prefs.getBytes("cal", &cal, sizeof(cal));
-  } else {
-    cal.th.off_amps = DEFAULT_OFF_AMPS;
-    cal.th.work_mg = DEFAULT_WORK_MG;
-  }
+static void startCalStep(CalStep step) {
+  calRun.start(step, millis(), CAL_STEP_MS);
+  char m[96];
+  snprintf(m, sizeof(m), "recording %s for %lu s", calStepName(step),
+           (unsigned long)(CAL_STEP_MS / 1000));
+  setCalMessage(m);
 }
 
-enum class CalMode { NONE, IDLE, WORK, BASE };
-struct CalRun {
-  CalMode mode = CalMode::NONE;
-  uint32_t until = 0;
-  int n = 0;
-  float mg = 0, amps = 0, bands[BANDS] = {0}, g[3] = {0};
-} run;
-
-void startCal(CalMode m) {
-  run = CalRun();
-  run.mode = m;
-  run.until = millis() + 60000;
-  Serial.println("Recording for 60 s. Keep the machine in that condition.");
-}
-
-void finishCal() {
-  if (run.n < 10) {
-    Serial.println("Calibration failed: too few good readings.");
-    run.mode = CalMode::NONE;
+static void finishCalStep() {
+  const CalStep step = calRun.step();
+  const CalStats& st = calRun.stats();
+  calRun.stop();
+  if (st.n < CAL_MIN_SAMPLES) {
+    setCalMessage("step failed: too few good readings (sensor fault or machine starting up)");
     return;
   }
-  const float mg = run.mg / run.n, amps = run.amps / run.n;
-  if (run.mode == CalMode::IDLE) {
-    cal.idle_mg = mg;
-    cal.idle_amps = amps;
-  } else if (run.mode == CalMode::WORK) {
-    cal.work_mg = mg;
-    cal.work_amps = amps;
+  if (step == CalStep::OFF) {
+    cal.off = st;
+    memcpy(cal.gravity, st.g, sizeof(cal.gravity));  // mounted orientation
+    calDone |= 1;
+  } else if (step == CalStep::IDLE) {
+    cal.idle = st;
+    memcpy(cal.baseline, st.bands, sizeof(cal.baseline));  // healthy idle spectrum
+    calDone |= 2;
   } else {
-    for (int b = 0; b < BANDS; b++) cal.baseline[b] = run.bands[b] / run.n;
-    for (int a = 0; a < 3; a++) cal.gravity[a] = run.g[a] / run.n;
+    cal.active = st;
+    calDone |= 4;
   }
-  if (cal.idle_mg > 0 && cal.work_mg > 0) {
-    if (cal.work_mg > cal.idle_mg * 1.3f) {
-      // Geometric mean sits between the two levels.
-      cal.th.work_mg = sqrtf(cal.idle_mg * cal.work_mg);
-      Serial.printf("Work threshold set to %.0f mg\n", cal.th.work_mg);
+  char m[96];
+  snprintf(m, sizeof(m), "%s done: %.2f A, %.0f mg", calStepName(step), st.amps, st.mg);
+  setCalMessage(m);
+  if (calDone == 7) {
+    const CalResult r = computeThresholds(cal.off, cal.idle, cal.active);
+    if (r.ok) {
+      cal.th = r.th;
+      cal.calibrated = true;
+      saveCal();
+      detach.reset();
+      anomaly.reset();
+      snprintf(m, sizeof(m), "saved: on %.2f A, work %.0f mg%s", r.th.off_amps, r.th.work_mg,
+               (r.warnings & CAL_USES_CURRENT) ? " (using current)" : "");
+      setCalMessage(m);
     } else {
-      Serial.println("WARNING: idle and work vibration are too similar. "
-                     "Move the sensor closer to the tool/bearing and redo.");
+      setCalMessage(r.message);
     }
-  }
-  saveCal();
-  Serial.printf("Saved. Average %.2f A, %.0f mg\n", amps, mg);
-  run.mode = CalMode::NONE;
-}
-
-// ---------- telemetry queue (sent by a separate task) ----------
-struct Record {
-  uint32_t seq, end_ms;
-  float off_s, idle_s, active_s, fault_s, idle_wh, active_wh;
-  float amps, vib_mg, peak_hz;
-  uint8_t state;
-  bool anomaly;
-};
-constexpr int QUEUE_LEN = 1440;  // 12 hours at one record per 30 s
-static Record queueBuf[QUEUE_LEN];
-int qHead = 0, qCount = 0;
-SemaphoreHandle_t qLock;
-uint32_t bootId;
-
-void enqueue(const Record& r) {
-  xSemaphoreTake(qLock, portMAX_DELAY);
-  if (qCount == QUEUE_LEN) {  // full: drop the oldest
-    qHead = (qHead + 1) % QUEUE_LEN;
-    qCount--;
-  }
-  queueBuf[(qHead + qCount) % QUEUE_LEN] = r;
-  qCount++;
-  xSemaphoreGive(qLock);
-}
-
-bool post(const Record& r) {
-  char body[512];
-  snprintf(body, sizeof(body),
-           "{\"device\":\"%s\",\"boot\":%lu,\"seq\":%lu,\"age_s\":%lu,"
-           "\"off_s\":%.1f,\"idle_s\":%.1f,\"active_s\":%.1f,\"fault_s\":%.1f,"
-           "\"idle_wh\":%.3f,\"active_wh\":%.3f,\"amps\":%.2f,\"vib_mg\":%.1f,"
-           "\"peak_hz\":%.1f,\"state\":\"%s\",\"anomaly\":%s}",
-           DEVICE_ID, (unsigned long)bootId, (unsigned long)r.seq,
-           (unsigned long)((millis() - r.end_ms) / 1000), r.off_s, r.idle_s,
-           r.active_s, r.fault_s, r.idle_wh, r.active_wh, r.amps, r.vib_mg,
-           r.peak_hz, stateName((State)r.state), r.anomaly ? "true" : "false");
-
-  HTTPClient http;
-  WiFiClient plain;
-  WiFiClientSecure tls;
-  const String url = SERVER_URL;
-  bool ok;
-  if (url.startsWith("https://")) {
-    tls.setCACert(SERVER_CA_CERT);
-    ok = http.begin(tls, url);
+    calDone = 0;
   } else {
-    ok = http.begin(plain, url);
-  }
-  if (!ok) return false;
-  http.setTimeout(5000);
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Api-Key", API_KEY);
-  const int code = http.POST((uint8_t*)body, strlen(body));
-  http.end();
-  if (code != 200) Serial.printf("Upload failed: %d\n", code);
-  // 400 means the server will never accept this record, so do not retry it.
-  return code == 200 || code == 400;
-}
-
-void networkTask(void*) {
-  uint32_t lastTry = 0;
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  for (;;) {
-    if (WiFi.status() != WL_CONNECTED) {
-      if (millis() - lastTry > 15000) {
-        lastTry = millis();
-        WiFi.disconnect();
-        WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-      }
-      vTaskDelay(pdMS_TO_TICKS(500));
-      continue;
-    }
-    xSemaphoreTake(qLock, portMAX_DELAY);
-    const bool have = qCount > 0;
-    Record r = {};
-    if (have) r = queueBuf[qHead];
-    xSemaphoreGive(qLock);
-
-    if (have && post(r)) {
-      xSemaphoreTake(qLock, portMAX_DELAY);
-      // The oldest entry may have been dropped while we were sending.
-      if (qCount > 0 && queueBuf[qHead].seq == r.seq) {
-        qHead = (qHead + 1) % QUEUE_LEN;
-        qCount--;
-      }
-      xSemaphoreGive(qLock);
-      vTaskDelay(pdMS_TO_TICKS(100));
-    } else {
-      vTaskDelay(pdMS_TO_TICKS(have ? 5000 : 500));
-    }
+    saveCal();  // keep steps done so far across a reboot
   }
 }
 
-// ---------- main loop ----------
-StateDetector detector(ACTIVE_HOLD_MS);
-AnomalyDetector anomaly(ANOMALY_RATIO, ANOMALY_WINDOWS);
-Record acc = {};
-uint32_t lastMs, lastReportMs, seqNo = 0;
-State state = State::OFF;
-float lastAmps = 0, lastMg = 0, lastBias = 0;
-
-void handleSerial() {
-  if (!Serial.available()) return;
-  String c = Serial.readStringUntil('\n');
-  c.trim();
-  if (c == "cal idle") startCal(CalMode::IDLE);
-  else if (c == "cal work") startCal(CalMode::WORK);
-  else if (c == "cal base") startCal(CalMode::BASE);
-  else if (c == "cal clear") {
-    prefs.remove("cal");
+static void runCommand(const String& c) {
+  if (c == "cal_off") startCalStep(CalStep::OFF);
+  else if (c == "cal_idle") startCalStep(CalStep::IDLE);
+  else if (c == "cal_active") startCalStep(CalStep::ACTIVE);
+  else if (c == "cal_abort") { calRun.stop(); setCalMessage("stopped"); }
+  else if (c == "cal_clear") {
     cal = Calibration();
-    loadCal();
+    saveCal();
+    calDone = 0;
+    detach.reset();
     anomaly.reset();
-    Serial.println("Calibration cleared.");
-  } else if (c == "status") {
-    Serial.printf("state=%s amps=%.2f vib=%.0fmg bias=%.0fmV work_thr=%.0fmg "
-                  "wifi=%d queued=%d\n", stateName(state), lastAmps, lastMg,
-                  lastBias, cal.th.work_mg, WiFi.status() == WL_CONNECTED, qCount);
-    if (ctOverrange) Serial.println("WARNING: current above CT range, reading is wrong.");
-  } else {
-    Serial.println("Commands: status, cal idle, cal work, cal base, cal clear");
+    setCalMessage("cleared: not calibrated");
   }
 }
 
+// ---------- serial CLI ----------
+static void printDiag() {
+  Serial.println(net::diagJson(snapshot()));
+  const Snapshot s = snapshot();
+  for (int i = 0; i < HINT_COUNT; i++)
+    if (s.hints & (1u << i)) Serial.printf("  ! %s\n", hintText(1u << i));
+}
+
+static void handleSerial() {
+  if (!Serial.available()) return;
+  String line = Serial.readStringUntil('\n');
+  line.trim();
+  const int sp = line.indexOf(' ');
+  const String cmd = sp < 0 ? line : line.substring(0, sp);
+  String arg = sp < 0 ? "" : line.substring(sp + 1);
+  arg.trim();
+  if (cmd == "diag") printDiag();
+  else if (cmd == "i2c") {
+    uint8_t found[16];
+    const int n = hal::i2cScan(found, 16);
+    Serial.printf("I2C devices: %d\n", n);
+    for (int i = 0; i < n; i++) Serial.printf("  0x%02X\n", found[i]);
+    accel = hal::accelProbe();
+    Serial.printf("Accelerometer: %s at 0x%02X, ID 0x%02X, %.0f Hz\n", hal::accelName(accel.type),
+                  accel.addr, accel.who_am_i, accel.sample_hz);
+  } else if (cmd == "cal") {
+    if (arg == "off" || arg == "idle" || arg == "active" || arg == "abort" || arg == "clear")
+      runCommand("cal_" + arg);
+    else
+      Serial.printf("cal off|idle|active|abort|clear   (%s)\n", calMessage);
+  } else if (cmd == "wifi") {
+    if (arg == "reset") {
+      settings.ssid = "";
+      saveSettings(settings);
+      Serial.println("Wi-Fi cleared. Restarting into setup mode.");
+      delay(300);
+      ESP.restart();
+    }
+    Serial.printf("Wi-Fi %s, RSSI %d dBm, server %s, queued %d\n",
+                  net::connected() ? "connected" : "NOT connected", hal::wifiRssi(),
+                  settings.server.c_str(), snapshot().queued);
+  } else if (cmd == "set") {
+    const int s2 = arg.indexOf(' ');
+    const String err = s2 < 0 ? String("usage: set <key> <value>")
+                              : applySetting(settings, arg.substring(0, s2), arg.substring(s2 + 1));
+    if (err.length()) Serial.println(err);
+    else {
+      saveSettings(settings);
+      Serial.println("Saved. CT and supply values apply now; network values after 'reset'.");
+    }
+  } else if (cmd == "show") Serial.println(settingsSummary(settings));
+  else if (cmd == "setup") {
+    Serial.println("Restarting into setup mode.");
+    Preferences p;
+    p.begin("boot", false);
+    p.putBool("portal", true);
+    p.end();
+    delay(300);
+    ESP.restart();
+  } else if (cmd == "reset") ESP.restart();
+  else if (line.length()) {
+    Serial.println("Commands: diag | i2c | cal off|idle|active|abort|clear | wifi [reset] |\n"
+                   "          show | set <key> <value> | setup | reset\n"
+                   "Settings: ct current|voltage, turns, burden, apv, noise, phases, volts,\n"
+                   "          pfidle, pfactive, device, server, apikey, admin, ssid, pass");
+  }
+}
+
+// ---------- BOOT button ----------
+static bool lastButton = false;
+static uint32_t buttonSince = 0;
+
+static void handleButton(uint32_t now) {
+  const bool pressed = hal::bootPressed();
+  if (pressed && !lastButton) buttonSince = now;
+  if (!pressed && lastButton && now - buttonSince > 50 && now - buttonSince < 2000 &&
+      !calRun.running()) {
+    // Each press records the next step: OFF, then IDLE, then ACTIVE.
+    startCalStep(!(calDone & 1) ? CalStep::OFF : !(calDone & 2) ? CalStep::IDLE : CalStep::ACTIVE);
+  }
+  lastButton = pressed;
+}
+
+// ---------- setup ----------
 void setup() {
   Serial.begin(115200);
-  pinMode(PIN_LED, OUTPUT);
-  pinMode(PIN_ADXL_CS, OUTPUT);
-  digitalWrite(PIN_ADXL_CS, HIGH);
-  SPI.begin(PIN_SCK, PIN_MISO, PIN_MOSI, -1);  // CS is driven by hand
-#if HW_PCB_V2
-  Wire.begin(PIN_SDA, PIN_SCL, 400000);
-#else
-  analogReadResolution(12);
-  analogSetAttenuation(ADC_11db);
-#endif
-  prefs.begin("monitor", false);
+  delay(200);
+  hal::begin();
+  Serial.printf("\nClip-on machine monitor %s\n", FW_VERSION);
+  loadSettings(settings);
+
+  bool portal = !settings.configured();
+  Preferences boot;
+  boot.begin("boot", false);
+  if (boot.getBool("portal", false)) {
+    portal = true;
+    boot.putBool("portal", false);
+  }
+  boot.end();
+  const uint32_t t0 = millis();
+  while (hal::bootPressed() && millis() - t0 < 3000) delay(10);
+  if (hal::bootPressed()) portal = true;  // held for 3 s
+  if (portal) net::runPortal(settings);   // does not return
+
+  calPrefs.begin("cal", false);
   loadCal();
-  bootId = esp_random();
-  qLock = xSemaphoreCreateMutex();
-  xTaskCreatePinnedToCore(networkTask, "net", 8192, nullptr, 1, nullptr, 0);
+  if (cal.calibrated) strlcpy(calMessage, "calibrated", sizeof(calMessage));
+  accel = hal::accelProbe();
+  Serial.println(settingsSummary(settings));
+  Serial.printf("Accelerometer: %s at 0x%02X, %.0f Hz\n", hal::accelName(accel.type), accel.addr,
+                accel.sample_hz);
+
+  lock = xSemaphoreCreateMutex();
+  hal::watchdogBegin(WDT_TIMEOUT_S);
+  hal::watchdogAddThisTask();
+  net::start(settings);
   lastMs = lastReportMs = millis();
 }
 
+// ---------- loop ----------
 void loop() {
+  hal::watchdogFeed();
   handleSerial();
+  const uint32_t now0 = millis();
+  handleButton(now0);
+  {
+    char cmd[20];
+    xSemaphoreTake(lock, portMAX_DELAY);
+    strlcpy(cmd, pendingCmd, sizeof(cmd));
+    pendingCmd[0] = 0;
+    xSemaphoreGive(lock);
+    if (cmd[0]) runCommand(cmd);
+  }
 
-  bool ctOk = false;
-  const CurrentReading cur = captureCurrent(ctOk);
-  Spectrum spec = {};
-  float gravity[3] = {0, 0, 0};
-  const bool vibOk = captureVibration(spec, gravity);
-  const bool calibrated = cal.gravity[0] != 0 || cal.gravity[1] != 0 || cal.gravity[2] != 0;
-  const bool mounted = !calibrated || angleDeg(gravity, cal.gravity) < MAX_TILT_DEG;
+  // Current: 200 ms window, own mean removed
+  hal::sampleCt(ctBuf, CT_SAMPLES, 250);
+  const CurrentReading cur =
+      rmsCurrent(ctBuf, CT_SAMPLES, settings.ampsPerVolt(), settings.noiseAmps, ADC_LO_MV, ADC_HI_MV);
+  const bool ctOk = fabsf(cur.mean_mv - BIAS_NOMINAL_MV) < 300;
+  const Thresholds& th = cal.th;
+  const bool settling = inrush.update(millis(), cur.amps, th.off_amps);
 
+  hal::watchdogFeed();
+  const Vibration vib = captureVibration();
   const uint32_t now = millis();
-  state = detector.update(now, cur.amps, spec.total_mg, vibOk && ctOk && mounted, cal.th);
-  lastAmps = cur.amps;
-  lastMg = spec.total_mg;
-  lastBias = cur.mean_mv;
+
+  bool detached = false;
+  if (cal.calibrated && vib.ok) detached = detach.update(vib.gravity, cal.gravity);
+  State state;
+  if (detached) {
+    state = State::DETACHED;
+    detector.reset();
+  } else {
+    state = detector.update(now, cur.amps, vib.spec.total_mg, vib.ok && ctOk, th, !settling);
+  }
 
   // Anomaly is judged only while idle, so cutting noise does not confuse it.
-  if (state == State::IDLE && spec.total_mg < cal.th.work_mg) anomaly.update(spec, cal.baseline);
+  if (state == State::IDLE && !settling && vib.spec.total_mg < th.work_mg)
+    anomaly.update(vib.spec, cal.baseline);
 
-  if (run.mode != CalMode::NONE) {
-    if (vibOk && ctOk && cur.amps >= cal.th.off_amps) {
-      run.n++;
-      run.mg += spec.total_mg;
-      run.amps += cur.amps;
-      for (int b = 0; b < BANDS; b++) run.bands[b] += spec.band_mg[b];
-      for (int a = 0; a < 3; a++) run.g[a] += gravity[a];
-    }
-    if ((int32_t)(now - run.until) >= 0) finishCal();
+  if (calRun.running()) {
+    calRun.add(now, vib.ok && ctOk && !settling, cur.amps, vib.spec.total_mg, vib.gravity,
+               vib.spec.band_mg);
+    if (calRun.finished(now)) finishCalStep();
   }
 
+  // Accumulate the report
   const float dt = (now - lastMs) / 1000.0f;
   lastMs = now;
-  if (state == State::OFF) {
-    acc.off_s += dt;
-  } else if (state == State::IDLE) {
-    acc.idle_s += dt;
-    acc.idle_wh += estimateWatts(cur.amps, LINE_VOLTS, PHASES, PF_IDLE) * dt / 3600;
-  } else if (state == State::ACTIVE) {
-    acc.active_s += dt;
-    acc.active_wh += estimateWatts(cur.amps, LINE_VOLTS, PHASES, PF_ACTIVE) * dt / 3600;
-  } else {
-    acc.fault_s += dt;
+  switch (state) {
+    case State::OFF: acc.off_s += dt; break;
+    case State::IDLE:
+      acc.idle_s += dt;
+      acc.idle_wh += estimateWatts(cur.amps, settings.volts, settings.phases, settings.pfIdle) * dt / 3600;
+      break;
+    case State::ACTIVE:
+      acc.active_s += dt;
+      acc.active_wh += estimateWatts(cur.amps, settings.volts, settings.phases, settings.pfActive) * dt / 3600;
+      if (!settling) {
+        activeAmpsSum += cur.amps;
+        activeMgSum += vib.spec.total_mg;
+        activeN++;
+      }
+      break;
+    case State::DETACHED: acc.detached_s += dt; break;
+    default: acc.fault_s += dt;
   }
 
-  // LED: on = working, slow blink = idle, fast blink = fault, off = machine off
-  const bool led = state == State::ACTIVE ||
-                   (state == State::IDLE && (now / 1000) % 2) ||
-                   (state == State::FAULT && (now / 200) % 2);
-  digitalWrite(PIN_LED, led);
+  // LED: on = working, slow blink = idle, fast blink = fault/detached,
+  // double blink = calibrating, off = machine off
+  const uint32_t ph = now % 1000;
+  bool led = state == State::ACTIVE || (state == State::IDLE && ph < 500) ||
+             ((state == State::FAULT || state == State::DETACHED) && (now / 150) % 2);
+  if (calRun.running()) led = ph < 100 || (ph > 200 && ph < 300);
+  hal::led(led);
+
+  // Diagnostics snapshot
+  DiagInput d = {accel.type != hal::AccelType::NONE,
+                 accel.type == hal::AccelType::ADXL345 || accel.type == hal::AccelType::LIS3DH,
+                 vib.stuck, vib.overrun, cur.mean_mv, cur.amps, vib.spec.total_mg,
+                 norm3(vib.gravity), detach.angle(), cur.overrange, cal.calibrated, detached,
+                 net::connected(), hal::wifiRssi()};
+  xSemaphoreTake(lock, portMAX_DELAY);
+  snap.state = (uint8_t)state;
+  snap.amps = cur.amps;
+  snap.bias_mv = cur.mean_mv;
+  snap.p2p_mv = cur.p2p_mv;
+  snap.ct_ok = ctOk;
+  snap.ct_overrange = cur.overrange;
+  snap.inrush = settling;
+  snap.vib_mg = vib.spec.total_mg;
+  snap.peak_hz = vib.spec.peak_hz;
+  memcpy(snap.gravity, vib.gravity, sizeof(snap.gravity));
+  snap.gravity_mg = norm3(vib.gravity);
+  snap.tilt_deg = cal.calibrated ? detach.angle() : 0;
+  snap.accel_ok = vib.ok;
+  snap.accel_stuck = vib.stuck;
+  snap.accel_overrun = vib.overrun;
+  snap.accel_type = (uint8_t)accel.type;
+  snap.accel_addr = accel.addr;
+  snap.accel_id = accel.who_am_i;
+  snap.accel_hz = accel.sample_hz;
+  snap.calibrated = cal.calibrated;
+  snap.detached = detached;
+  snap.cal_step = (uint8_t)calRun.step();
+  snap.cal_remaining_ms = calRun.remainingMs(now);
+  strlcpy(snap.cal_message, calMessage, sizeof(snap.cal_message));
+  snap.hints = diagnose(d);
+  snap.uptime_s = now / 1000;
+  xSemaphoreGive(lock);
+  static uint32_t lastScan = 0;
+  if (now - lastScan > 10000 || lastScan == 0) {  // I2C scan for the wiring doctor
+    lastScan = now;
+    uint8_t found[8];
+    const int n = hal::i2cScan(found, 8);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    memcpy(snap.i2c_found, found, sizeof(found));
+    snap.i2c_count = n;
+    xSemaphoreGive(lock);
+  }
 
   if (now - lastReportMs >= REPORT_MS) {
     lastReportMs = now;
     acc.seq = ++seqNo;
     acc.end_ms = now;
     acc.amps = cur.amps;
-    acc.vib_mg = spec.total_mg;
-    acc.peak_hz = spec.peak_hz;
+    acc.vib_mg = vib.spec.total_mg;
+    acc.peak_hz = vib.spec.peak_hz;
+    acc.active_amps = activeN ? activeAmpsSum / activeN : 0;
+    acc.active_mg = activeN ? activeMgSum / activeN : 0;
     acc.state = (uint8_t)state;
     acc.anomaly = anomaly.active();
-    enqueue(acc);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    outbox.push(acc);
+    xSemaphoreGive(lock);
     acc = Record{};
+    activeAmpsSum = activeMgSum = 0;
+    activeN = 0;
   }
 }

@@ -4,3 +4,4 @@ server/.env
 *.db
 __pycache__/
 core_test
+server/factory.json
