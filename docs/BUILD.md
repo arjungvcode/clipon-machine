@@ -1,5 +1,8 @@
 # Blueprint and build guide
 
+For the custom PCB version, see `hardware/v2/README.md`. This guide describes the
+DevKit breadboard build.
+
 ## 1. System
 
 ```mermaid
@@ -16,7 +19,7 @@ flowchart LR
 | OFF | current below the off threshold |
 | ACTIVE | vibration above the work threshold, held 20 s to bridge strokes |
 | IDLE | powered, but no work vibration |
-| FAULT | sensor missing, moved or unplugged; never counted as idle |
+| FAULT | sensor missing, moved or unplugged, or a minute of working-level vibration with no current; never counted as idle |
 
 ## 2. Safety and the one design constraint
 

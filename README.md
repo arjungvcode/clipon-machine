@@ -12,7 +12,8 @@ Arduino core 2.0.9. It has not run on a board, and core 3.x is untested.
 | Folder | Contents |
 |---|---|
 | `docs/BUILD.md` | blueprint: parts, wiring, safety, flashing, calibration |
-| `hardware/` | wiring diagram (`wiring.svg`) and its generator |
+| `hardware/` | breadboard wiring diagram (`wiring.svg`) and its generator |
+| `hardware/v2/` | USB-powered board: schematic, BOM and notes (no PCB layout yet) |
 | `firmware/monitor/` | Arduino sketch for ESP32-S3 |
 | `firmware/test/` | PC tests for the core logic |
 | `server/` | dashboard, database and Telegram/WhatsApp alerts (Python, no dependencies) |

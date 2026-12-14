@@ -1,17 +1,30 @@
 // Copy to config.h and edit for each machine.
 #pragma once
 
-// Pins (ESP32-S3-DevKitC-1)
-constexpr int PIN_CT = 1;       // ADC1 channel 0
+// Which hardware is this?
+//   0 = ESP32-S3-DevKitC-1 on a breadboard (docs/BUILD.md)
+//   1 = USB-powered board with ADS1115 (hardware/v2)
+#define HW_PCB_V2 0
+
+// Pins, both versions
 constexpr int PIN_ADXL_CS = 10;
 constexpr int PIN_MOSI = 11;
 constexpr int PIN_SCK = 12;
 constexpr int PIN_MISO = 13;
 constexpr int PIN_LED = 4;
 
-// Current sensor: amps per volt of CT output.
+#if HW_PCB_V2
+constexpr int PIN_SDA = 8;
+constexpr int PIN_SCL = 9;
+constexpr uint32_t ADXL_SPI_HZ = 1000000;  // slower: the sensor is on a cable
+// SCT-013-000 (100 A : 50 mA, no internal burden) with the 33 ohm on the board.
+constexpr float CT_AMPS_PER_VOLT = 2000.0f / 33.0f;
+#else
+constexpr int PIN_CT = 1;  // ADC1 channel 0
+constexpr uint32_t ADXL_SPI_HZ = 2000000;
 // SCT-013-030 (30 A / 1 V) = 30.  SCT-013-050 (50 A / 1 V) = 50.
 constexpr float CT_AMPS_PER_VOLT = 30.0f;
+#endif
 // Reading with the CT clipped on and the machine switched off.
 constexpr float CT_NOISE_AMPS = 0.15f;
 

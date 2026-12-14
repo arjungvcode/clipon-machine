@@ -11,6 +11,7 @@
 #include <SPI.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <Wire.h>
 #include <esp_random.h>
 
 #include "monitor_core.h"
@@ -21,7 +22,7 @@ using namespace mon;
 
 // ---------- ADXL345 over SPI ----------
 namespace adxl {
-SPISettings spi(2000000, MSBFIRST, SPI_MODE3);
+SPISettings spi(ADXL_SPI_HZ, MSBFIRST, SPI_MODE3);
 constexpr float MG_PER_LSB = 3.9f;  // full-resolution mode
 
 void write(uint8_t reg, uint8_t val) {
@@ -106,18 +107,79 @@ bool captureVibration(Spectrum& out, float gravity[3]) {
 }
 
 // ---------- current ----------
+bool ctOverrange = false;  // signal too large to measure correctly
+
+#if HW_PCB_V2
+namespace ads {
+constexpr int ADDR = 0x48;
+// AIN0 minus AIN1, +-2.048 V, continuous, 860 samples/s, comparator off
+constexpr uint16_t CONFIG = 0x84E3;
+constexpr float MV_PER_LSB = 0.0625f;
+
+bool write(uint8_t reg, uint16_t val) {
+  Wire.beginTransmission(ADDR);
+  Wire.write(reg);
+  Wire.write((uint8_t)(val >> 8));
+  Wire.write((uint8_t)val);
+  return Wire.endTransmission() == 0;
+}
+
+bool read(uint8_t reg, uint16_t& out) {
+  Wire.beginTransmission(ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(ADDR, 2) != 2) return false;
+  const uint8_t hi = Wire.read();
+  const uint8_t lo = Wire.read();
+  out = (uint16_t)((hi << 8) | lo);
+  return true;
+}
+}  // namespace ads
+
+constexpr int CT_SAMPLES = 172;  // 200 ms at 860/s = 10 cycles at 50 Hz
+static float ctBuf[CT_SAMPLES];
+
+// ok is false if the ADC does not answer or the input has a DC offset.
+CurrentReading captureCurrent(bool& ok) {
+  ok = false;
+  ctOverrange = false;
+  uint16_t raw;
+  // Writing the config every time also recovers from a brown-out of the ADC.
+  if (!ads::write(0x01, ads::CONFIG) || !ads::read(0x01, raw) ||
+      (raw & 0x7FFF) != (ads::CONFIG & 0x7FFF)) {
+    return {0, 0};
+  }
+  delay(3);  // first conversion
+  uint32_t next = micros();
+  for (int i = 0; i < CT_SAMPLES; i++) {
+    if (!ads::read(0x00, raw)) return {0, 0};
+    ctBuf[i] = (int16_t)raw * ads::MV_PER_LSB;
+    // Beyond this the CT input reaches the supply rails and clips.
+    if (fabsf(ctBuf[i]) > 1650.0f) ctOverrange = true;
+    next += 1163;
+    while ((int32_t)(micros() - next) < 0) {}
+  }
+  const CurrentReading r = rmsCurrent(ctBuf, CT_SAMPLES, CT_AMPS_PER_VOLT, CT_NOISE_AMPS);
+  ok = fabsf(r.mean_mv) < 100;
+  return r;
+}
+#else
 constexpr int CT_SAMPLES = 800;  // 200 ms at 4 kHz = 10 cycles at 50 Hz
 static uint16_t ctBuf[CT_SAMPLES];
 
-CurrentReading captureCurrent() {
+// ok is false if the bias is far from mid-rail (CT plug or bias resistors wrong).
+CurrentReading captureCurrent(bool& ok) {
   uint32_t next = micros();
   for (int i = 0; i < CT_SAMPLES; i++) {
     ctBuf[i] = analogReadMilliVolts(PIN_CT);
     next += 250;
     while ((int32_t)(micros() - next) < 0) {}
   }
-  return rmsCurrent(ctBuf, CT_SAMPLES, CT_AMPS_PER_VOLT, CT_NOISE_AMPS);
+  const CurrentReading r = rmsCurrent(ctBuf, CT_SAMPLES, CT_AMPS_PER_VOLT, CT_NOISE_AMPS);
+  ok = r.mean_mv > 1350 && r.mean_mv < 1950;
+  return r;
 }
+#endif
 
 // ---------- calibration (stored in flash) ----------
 struct Calibration {
@@ -306,6 +368,7 @@ void handleSerial() {
     Serial.printf("state=%s amps=%.2f vib=%.0fmg bias=%.0fmV work_thr=%.0fmg "
                   "wifi=%d queued=%d\n", stateName(state), lastAmps, lastMg,
                   lastBias, cal.th.work_mg, WiFi.status() == WL_CONNECTED, qCount);
+    if (ctOverrange) Serial.println("WARNING: current above CT range, reading is wrong.");
   } else {
     Serial.println("Commands: status, cal idle, cal work, cal base, cal clear");
   }
@@ -317,8 +380,12 @@ void setup() {
   pinMode(PIN_ADXL_CS, OUTPUT);
   digitalWrite(PIN_ADXL_CS, HIGH);
   SPI.begin(PIN_SCK, PIN_MISO, PIN_MOSI, -1);  // CS is driven by hand
+#if HW_PCB_V2
+  Wire.begin(PIN_SDA, PIN_SCL, 400000);
+#else
   analogReadResolution(12);
   analogSetAttenuation(ADC_11db);
+#endif
   prefs.begin("monitor", false);
   loadCal();
   bootId = esp_random();
@@ -330,12 +397,11 @@ void setup() {
 void loop() {
   handleSerial();
 
-  const CurrentReading cur = captureCurrent();
+  bool ctOk = false;
+  const CurrentReading cur = captureCurrent(ctOk);
   Spectrum spec = {};
   float gravity[3] = {0, 0, 0};
   const bool vibOk = captureVibration(spec, gravity);
-  // Bias far from mid-rail means the CT plug or bias resistors are wrong.
-  const bool ctOk = cur.mean_mv > 1350 && cur.mean_mv < 1950;
   const bool calibrated = cal.gravity[0] != 0 || cal.gravity[1] != 0 || cal.gravity[2] != 0;
   const bool mounted = !calibrated || angleDeg(gravity, cal.gravity) < MAX_TILT_DEG;
 

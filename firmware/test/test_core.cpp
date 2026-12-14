@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include "monitor_core.h"
 using namespace mon;
 
@@ -16,6 +17,37 @@ static void testRms() {
   assert(fabsf(r.mean_mv - 1650) < 2);
   for (auto& v : mv) v = 1650;
   assert(rmsCurrent(mv, 800, 30, 0.15f).amps == 0);
+}
+
+// v2 board: signed differential millivolts from the ADS1115, 172 samples in 10 cycles
+static void testRmsDifferential() {
+  float mv[172];
+  const float a_per_v = 2000.0f / 33.0f;
+  for (float amps : {1.0f, 10.0f, 70.0f}) {
+    const float peak = amps / a_per_v * 1000 * sqrtf(2);
+    for (int i = 0; i < 172; i++) mv[i] = peak * sinf(2 * PI_F * 10 * i / 172 + 0.3f);
+    CurrentReading r = rmsCurrent(mv, 172, a_per_v, 0.15f);
+    assert(fabsf(r.amps - amps) < amps * 0.02f);
+    assert(fabsf(r.mean_mv) < 1);
+  }
+}
+
+// Vibration with no current means the CT is unplugged or off the wire.
+static void testNoCurrentButVibrating() {
+  Thresholds t;
+  StateDetector d(20000, 60000);
+  assert(d.update(0, 0, 400, true, t) == State::OFF);       // could be a neighbour
+  assert(d.update(59000, 0, 5, true, t) == State::OFF);     // gap longer than hold
+  for (uint32_t ms = 100000; ms < 160000; ms += 10000)
+    assert(d.update(ms, 0, 400, true, t) == State::OFF);
+  assert(d.update(160000, 0, 400, true, t) == State::FAULT);
+  assert(d.update(170000, 0, 5, true, t) == State::FAULT);  // short gap
+  assert(d.update(181000, 0, 5, true, t) == State::OFF);    // vibration really stopped
+  // Current coming back clears the history.
+  StateDetector e(20000, 60000);
+  e.update(0, 0, 400, true, t);
+  assert(e.update(30000, 6, 400, true, t) == State::ACTIVE);
+  assert(e.update(70000, 0, 400, true, t) == State::OFF);
 }
 
 static void testSpectrum() {
@@ -70,6 +102,8 @@ static void testPower() {
 
 int main() {
   testRms();
+  testRmsDifferential();
+  testNoCurrentButVibrating();
   testSpectrum();
   testState();
   testAnomaly();

@@ -26,12 +26,13 @@ inline const char* stateName(State s) {
 // ---------- current ----------
 
 struct CurrentReading {
-  float mean_mv;  // DC bias at the ADC pin, should sit near 1650 mV
+  float mean_mv;  // DC level: about 1650 on an ESP32 pin, about 0 differential
   float amps;     // RMS amps after noise removal
 };
 
 // samples in millivolts, covering a whole number of mains cycles.
-inline CurrentReading rmsCurrent(const uint16_t* mv, size_t n,
+template <typename T>
+inline CurrentReading rmsCurrent(const T* mv, size_t n,
                                  float amps_per_volt, float noise_amps) {
   if (n == 0) return {0, 0};
   double sum = 0, sq = 0;
@@ -148,14 +149,29 @@ struct Thresholds {
 };
 
 // hold_ms keeps ACTIVE alive between press strokes or short tool changes.
+// Working-level vibration with no current for mismatch_ms is a FAULT: the CT is
+// probably unplugged or off the wire, and reporting OFF would be wrong.
 class StateDetector {
  public:
-  explicit StateDetector(uint32_t hold_ms = 20000) : hold_ms_(hold_ms) {}
+  explicit StateDetector(uint32_t hold_ms = 20000, uint32_t mismatch_ms = 60000)
+      : hold_ms_(hold_ms), mismatch_ms_(mismatch_ms) {}
 
   State update(uint32_t now_ms, float amps, float vib_mg, bool sensors_ok,
                const Thresholds& t) {
-    if (!sensors_ok) { has_work_ = false; return State::FAULT; }
-    if (amps < t.off_amps) { has_work_ = false; return State::OFF; }
+    if (!sensors_ok) { has_work_ = shaking_ = false; return State::FAULT; }
+    if (amps < t.off_amps) {
+      has_work_ = false;
+      if (vib_mg >= t.work_mg) {
+        if (!shaking_) shake_since_ms_ = now_ms;
+        shaking_ = true;
+        shake_last_ms_ = now_ms;
+      } else if (shaking_ && now_ms - shake_last_ms_ > hold_ms_) {
+        shaking_ = false;
+      }
+      return shaking_ && now_ms - shake_since_ms_ >= mismatch_ms_ ? State::FAULT
+                                                                  : State::OFF;
+    }
+    shaking_ = false;
     if (vib_mg >= t.work_mg && amps >= t.work_amps) {
       has_work_ = true;
       last_work_ms_ = now_ms;
@@ -166,9 +182,9 @@ class StateDetector {
   }
 
  private:
-  uint32_t hold_ms_;
-  uint32_t last_work_ms_ = 0;
-  bool has_work_ = false;
+  uint32_t hold_ms_, mismatch_ms_;
+  uint32_t last_work_ms_ = 0, shake_since_ms_ = 0, shake_last_ms_ = 0;
+  bool has_work_ = false, shaking_ = false;
 };
 
 // ---------- anomaly ----------
