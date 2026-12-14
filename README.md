@@ -8,8 +8,8 @@ machine sits idle in paid time.
 
 **Status: prototype, never run on hardware.** Logic, server and simulator are
 tested; the firmware compiles for ESP32-S3 on Arduino core 2.0.9 (3.x
-untested). On-device behaviour is [SIMULATED] until built. The PCB is placed
-but not routed.
+untested). On-device behaviour is [SIMULATED] until built. The PCB is routed
+and passes KiCad DRC, but has never been manufactured.
 
 ## Try it now, without hardware
 
@@ -33,7 +33,7 @@ simulator type `help`: `idle lathe`, `detach press`, `dropout cnc 120`,
 | `docs/DAY1_BRINGUP.md` | flashing, setup portal, wiring doctor, calibration |
 | `docs/AUDIT.md` | what changed in 2.1 and why; core 2.x vs 3.x notes |
 | `hardware/` | breadboard wiring diagram and its generator |
-| `hardware/v2/` | USB-powered PCB: schematic, placed layout, BOM |
+| `hardware/v2/` | USB-powered PCB: schematic, routed layout, BOM, fabrication files |
 | `firmware/monitor/` | ESP32-S3 firmware; `monitor_core.h` is hardware-independent |
 | `firmware/test/` | PC tests for the core logic |
 | `server/` | dashboard, database, alerts (Python standard library only) |

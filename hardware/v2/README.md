@@ -1,19 +1,22 @@
 # Version 2.1 board: USB powered, ESP32 ADC front-end
 
-**Status: schematic done, parts placed, PCB NOT routed yet.** No fabrication
-files are included, and this circuit has never been built. KiCad's netlist was
-checked against the intended connections; placement passes DRC apart from the
-unrouted connections and silkscreen warnings.
+**Status: routed, DRC clean, never manufactured or tested.** KiCad's netlist
+was checked against the intended connections, and the board passes KiCad's
+design-rule check with no errors. Sixteen warnings remain: silkscreen overlaps,
+plus footprints not linked to a KiCad library table. It has not been built, so
+treat the first order as a prototype run of 5 boards.
 
 | File | What it is |
 |---|---|
 | `clipon-v2.pdf` | the schematic, for reading |
 | `clipon-v2.kicad_sch` | the schematic, for KiCad 7 or later |
-| `clipon-v2.kicad_pcb` | 66 × 50 mm, 2 layers, parts placed, ground pours, not routed |
+| `clipon-v2.kicad_pcb` | 66 × 50 mm, 2 layers, routed (Freerouting), ground pours with stitching vias |
 | `bom.csv` | parts with LCSC numbers (check stock when ordering) |
-| `drc.txt` | KiCad design-rule report for the placed board |
+| `drc.txt` | KiCad design-rule report: 0 errors |
+| `fab/gerbers-jlcpcb.zip` | Gerbers and drill files to upload |
+| `fab/bom-jlcpcb.csv`, `fab/cpl-jlcpcb.csv` | JLCPCB assembly BOM and placement files |
 | `gen_schematic.py` | regenerates the schematic and BOM |
-| `gen_pcb.py` | regenerates the board; with `--freerouting` also routes it and writes `fab/` |
+| `gen_pcb.py` | regenerates the board; with `--freerouting` routes it, adds ground stitching, runs DRC and writes `fab/` |
 
 ## Front-end
 
@@ -48,27 +51,26 @@ powered hub if that happens.
 |---|---|---|---|---|
 | Breakout | VCC (3V3) | GND | SDA | SCL |
 
-## Routing the board (to do)
+## Ordering (JLCPCB)
 
-The layout script can autoroute with Freerouting, but it was not run here.
-Two options:
+1. Upload `fab/gerbers-jlcpcb.zip`: 2 layers, 1.6 mm, HASL lead-free.
+   The ESP32 module footprint has 0.2 mm thermal vias, below the 0.3 mm
+   standard hole; accept the small surcharge or delete those vias in KiCad.
+2. For assembly, upload `fab/bom-jlcpcb.csv` and `fab/cpl-jlcpcb.csv`.
+3. **Check every part's rotation and polarity in JLCPCB's preview.** KiCad and
+   JLCPCB footprint origins differ, especially for SOT-23 parts (U3, U4, D1),
+   the USB-C jack, the SMB diode D4 and the electrolytic C9 (+ side).
+4. J2 (JST, through-hole) and the buttons can be assembled by JLCPCB or hand-soldered.
+5. Before ordering, open the board in KiCad 7+ once and look it over. This
+   layout came from an autorouter and has had no human review.
 
-1. Open `clipon-v2.kicad_pcb` in KiCad 7+, route by hand (about 55 connections;
-   power nets 0.5 mm), refill zones (B), run DRC, then File → Fabrication
-   Outputs.
-2. Or download Freerouting 1.9.0 yourself from
-   https://github.com/freerouting/freerouting/releases and run
-   `python3 gen_pcb.py --freerouting freerouting-1.9.0.jar`. It routes, fills
-   zones, runs DRC and writes `fab/` (Gerbers, drill, `bom-jlcpcb.csv`,
-   `cpl-jlcpcb.csv`).
+To regenerate: download Freerouting 1.9.0 from
+https://github.com/freerouting/freerouting/releases and run
+`python3 gen_pcb.py --freerouting freerouting-1.9.0.jar` (on a headless Linux
+machine it uses `xvfb-run`).
 
-Before ordering:
-
-1. DRC with no errors, and no unconnected items.
-2. Keep D1, C2 and R4 close to GPIO4, and C6/C7 at the module's 3V3 pin.
-3. Check the J3 footprint against the datasheet of the jack you buy.
-4. In JLCPCB's assembly preview, check the rotation of every IC, diode and the
-   electrolytic capacitor (polarity).
+Layout notes: D1, C2 and R4 sit near GPIO4; C6 and C7 at the module's 3V3
+pin; power nets are 0.5 mm, signals 0.25 mm; 0.2 mm clearance.
 
 ## Flashing
 

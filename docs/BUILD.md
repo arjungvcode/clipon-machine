@@ -3,7 +3,7 @@
 Two ways to build the same monitor, with the same pins and firmware:
 
 - **Breadboard/perfboard:** ESP32-S3-DevKitC-1 plus a few parts (this guide).
-- **PCB:** `hardware/v2/` (schematic, placed layout, BOM). Read its README first.
+- **PCB:** `hardware/v2/` (schematic, routed layout, BOM, Gerbers). Read its README first.
 
 After building, follow `docs/DAY1_BRINGUP.md`. To try everything without
 hardware, run the virtual factory (section 7).

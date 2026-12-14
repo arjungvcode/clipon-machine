@@ -10,6 +10,7 @@ import argparse
 import csv
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -92,6 +93,8 @@ def build():
         fp.SetOrientationDegrees(rot)
         if p["lcsc"]:
             fp.SetProperty("LCSC", p["lcsc"])
+        if p["ref"] in ("J1", "J2", "J3"):  # solid ground on connector pins
+            fp.SetZoneConnection(pcbnew.ZONE_CONNECTION_FULL)
         ref = fp.Reference()
         ref.SetTextSize(pcbnew.VECTOR2I(mm(0.8), mm(0.8)))
         ref.SetTextThickness(mm(0.12))
@@ -147,19 +150,172 @@ def route(board, jar):
            f'      (rule (width 500) (clearance 200))\n    )\n')
     text = text.replace("    (class kicad_default", cls + "    (class kicad_default", 1)
     open(dsn, "w").write(text)
-    subprocess.run(["java", "-Djava.awt.headless=true", "-jar", jar, "-de", dsn, "-do", ses,
-                    "-mp", "40"], check=True, timeout=1200,
+    cmd = ["java", "-jar", jar, "-de", dsn, "-do", ses, "-mp", "40"]
+    if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
+        cmd = ["xvfb-run", "-a"] + cmd  # Freerouting 1.9 needs a display even in batch mode
+    subprocess.run(cmd, check=True, timeout=1800, cwd=os.path.dirname(dsn),
                    stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-    if not pcbnew.ImportSpecctraSES(board, ses):
-        raise SystemExit("could not import the routed session")
+    shutil.rmtree(os.path.join(HERE, "logs"), ignore_errors=True)
+    import_ses(board, ses)
+    stitch(board)
     os.remove(dsn)
     os.remove(ses)
+
+
+def import_ses(board, path):
+    """Adds the tracks and vias of a Specctra session. (KiCad 7's own importer
+    works only inside the editor.) Session units: resolution um 10, y upwards."""
+    tree = sch.parse(open(path).read())
+
+    def find(node, key):
+        return [n for n in node if isinstance(n, list) and n and n[0] == key]
+
+    scale = 100  # 0.1 um -> nm
+    routes = find(tree, "routes")[0]
+    res = find(routes, "resolution")[0]
+    assert res[1] == "um" and res[2] == "10", res
+    layers = {"F.Cu": pcbnew.F_Cu, "B.Cu": pcbnew.B_Cu}
+    nets = board.GetNetsByName()
+    count = [0, 0]
+    for net in find(find(routes, "network_out")[0], "net"):
+        ni = nets[net[1].strip('"')]
+        for wire in find(net, "wire"):
+            path = find(wire, "path")[0]
+            layer, width = layers[path[1].strip('"')], int(float(path[2]) * scale)
+            xy = [float(v) * scale for v in path[3:]]
+            pts = [pcbnew.VECTOR2I(int(xy[i]), int(-xy[i + 1])) for i in range(0, len(xy), 2)]
+            for p1, p2 in zip(pts, pts[1:]):
+                t = pcbnew.PCB_TRACK(board)
+                t.SetStart(p1)
+                t.SetEnd(p2)
+                t.SetWidth(width)
+                t.SetLayer(layer)
+                t.SetNet(ni)
+                board.Add(t)
+                count[0] += 1
+        for via in find(net, "via"):
+            v = pcbnew.PCB_VIA(board)
+            v.SetPosition(pcbnew.VECTOR2I(int(float(via[2]) * scale), int(-float(via[3]) * scale)))
+            v.SetWidth(mm(0.6))
+            v.SetDrill(mm(0.3))
+            v.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
+            v.SetNet(ni)
+            board.Add(v)
+            count[1] += 1
+    print(f"imported {count[0]} track segments and {count[1]} vias")
+
+
+def _checker(board, clearance):
+    """Returns ok(point, avoid_parts): True if a GND via fits there."""
+    gnd = board.GetNetsByName()["GND"].GetNetCode()
+    reach = mm(0.3) + mm(clearance)  # via radius + clearance
+    parts = [fp.GetBoundingBox(False, False) for fp in board.GetFootprints()
+             if fp.GetReference() != "U1"]  # the module's underside is plain
+    boxes, points, segs = [], [], []
+    for pad in board.GetPads():
+        if pad.GetNetCode() != gnd:
+            boxes.append(pad.GetBoundingBox())
+    for t in board.GetTracks():
+        if isinstance(t, pcbnew.PCB_VIA):
+            points.append((t.GetPosition(), t.GetWidth() // 2 + (0 if t.GetNetCode() != gnd else mm(0.3))))
+        elif t.GetNetCode() != gnd:
+            segs.append((t.GetStart(), t.GetEnd(), t.GetWidth() // 2))
+
+    def in_box(b, p, m):
+        return b.GetX() - m <= p.x <= b.GetRight() + m and b.GetY() - m <= p.y <= b.GetBottom() + m
+
+    def seg_dist(p, a, b):
+        dx, dy = b.x - a.x, b.y - a.y
+        L = dx * dx + dy * dy
+        u = 0 if L == 0 else max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / L))
+        return ((a.x + u * dx - p.x) ** 2 + (a.y + u * dy - p.y) ** 2) ** 0.5
+
+    def ok(p, avoid_parts=True):
+        if avoid_parts and any(in_box(b, p, reach) for b in parts):
+            return False
+        if any(in_box(b, p, reach) for b in boxes):
+            return False
+        if any(((q.x - p.x) ** 2 + (q.y - p.y) ** 2) ** 0.5 < w + reach for q, w in points):
+            return False
+        return all(seg_dist(p, a, b) >= w + reach for a, b, w in segs)
+
+    return ok
+
+
+def _via(board, p):
+    v = pcbnew.PCB_VIA(board)
+    v.SetPosition(p)
+    v.SetWidth(mm(0.6))
+    v.SetDrill(mm(0.3))
+    v.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
+    v.SetNet(board.GetNetsByName()["GND"])
+    board.Add(v)
+
+
+def stitch(board, pitch=3.0, clearance=0.3):
+    """Ground vias on a grid wherever they clear every other net, so the top and
+    bottom pours (cut up by tracks) form one solid ground."""
+    ok = _checker(board, clearance)
+    added = 0
+    y = 1.5
+    while y < H - 1.4:
+        x = 1.5
+        while x < W - 1.4:
+            if ok(pt(x, y)):
+                _via(board, pt(x, y))
+                added += 1
+            x += pitch
+        y += pitch
+    print(f"added {added} ground stitching vias")
+
+
+def fix_islands(board, clearance=0.3):
+    """After filling: a top-layer ground island with no via and no through-hole
+    ground pin is cut off. Put a via at a clear spot inside it. Returns count."""
+    gnd = board.GetNetsByName()["GND"].GetNetCode()
+    anchors = [t.GetPosition() for t in board.GetTracks()
+               if isinstance(t, pcbnew.PCB_VIA) and t.GetNetCode() == gnd]
+    anchors += [p.GetPosition() for p in board.GetPads()
+                if p.GetNetCode() == gnd and p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH]
+    ok = _checker(board, clearance)
+    added = 0
+    for z in board.Zones():
+        if z.GetLayer() != pcbnew.F_Cu:
+            continue
+        polys = z.GetFilledPolysList(pcbnew.F_Cu)
+        for i in range(polys.OutlineCount()):
+            o = polys.Outline(i)
+            if any(o.PointInside(a) for a in anchors):
+                continue
+            bb = o.BBox()
+            step = mm(0.25)
+            done = False
+            y = bb.GetY()
+            while y <= bb.GetBottom() and not done:
+                x = bb.GetX()
+                while x <= bb.GetRight() and not done:
+                    p = pcbnew.VECTOR2I(int(x), int(y))
+                    # the whole via pad must sit inside the island
+                    ring = [pcbnew.VECTOR2I(int(x + dx), int(y + dy))
+                            for dx, dy in ((mm(0.45), 0), (-mm(0.45), 0), (0, mm(0.45)), (0, -mm(0.45)))]
+                    if o.PointInside(p) and all(o.PointInside(q) for q in ring) and ok(p, False):
+                        _via(board, p)
+                        added += 1
+                        done = True
+                    x += step
+                y += step
+            if not done:
+                print("warning: could not reach a ground island at",
+                      round(pcbnew.ToMM(bb.GetX()) - OX, 1), round(pcbnew.ToMM(bb.GetY()) - OY, 1))
+    return added
 
 
 def finish(board):
     board.Save(PCB)
     board = pcbnew.LoadBoard(PCB)  # filling a board built in memory crashes KiCad 7
     pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+    if fix_islands(board):
+        pcbnew.ZONE_FILLER(board).Fill(board.Zones())
     board.Save(PCB)
     report = os.path.join(HERE, "drc.txt")
     pcbnew.WriteDRCReport(board, report, pcbnew.EDA_UNITS_MILLIMETRES, True)
@@ -188,6 +344,11 @@ def fab():
             w.writerow([r["Ref"], r["PosX"] + "mm", r["PosY"] + "mm",
                         "Top" if r["Side"] == "top" else "Bottom", r["Rot"]])
     os.remove(pos)
+    import zipfile  # JLCPCB takes one zip of Gerbers and drill files
+    with zipfile.ZipFile(os.path.join(out, "gerbers-jlcpcb.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(os.listdir(out)):
+            if f.startswith("clipon-v2-"):
+                z.write(os.path.join(out, f), f)
     # JLCPCB BOM
     with open(os.path.join(HERE, "bom.csv")) as f, \
             open(os.path.join(out, "bom-jlcpcb.csv"), "w", newline="") as g:
