@@ -1,4 +1,4 @@
-// Clip-on machine monitor firmware for ESP32-S3 (Arduino core 3.x).
+// Clip-on machine monitor firmware for ESP32-S3 (Arduino core 2.0.9).
 // Board in Arduino IDE: "ESP32S3 Dev Module". Serial monitor: 115200 baud.
 //
 // Setup:  copy config.example.h -> config.h  and  secrets.example.h -> secrets.h

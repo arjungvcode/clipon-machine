@@ -6,8 +6,8 @@ accelerometer on an ESP32-S3, then alerts when a machine sits idle during a
 paid shift.
 
 **Status: prototype. Not yet built on hardware.** The signal processing, state
-logic and server have automated tests. The firmware has only been syntax-checked
-against stand-in headers, not compiled with the ESP32 toolchain.
+logic and server have automated tests. The firmware compiles for ESP32-S3 with
+Arduino core 2.0.9. It has not run on a board, and core 3.x is untested.
 
 | Folder | Contents |
 |---|---|

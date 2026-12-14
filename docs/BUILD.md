@@ -87,7 +87,8 @@ or put it behind an HTTPS reverse proxy before exposing it to the internet.
 
 1. Add `https://espressif.github.io/arduino-esp32/package_esp32_index.json`
    under Preferences → Additional boards manager URLs, then install
-   **esp32 by Espressif Systems** (3.x).
+   **esp32 by Espressif Systems**, version **2.0.9** (the version this code was
+   compiled with; 3.x is untested).
 2. In `firmware/monitor/`, copy `config.example.h` to `config.h` and
    `secrets.example.h` to `secrets.h`, then edit both.
 3. Open `monitor.ino`, choose **ESP32S3 Dev Module**, plug into the UART port,
