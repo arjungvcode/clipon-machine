@@ -42,6 +42,20 @@ simulator type `help`: `idle lathe`, `detach press`, `dropout cnc 120`,
   page with QR labels (`/labels`), an outbound webhook, database backup, signed uploads and mDNS discovery.
 - OTA images roll back unless the new firmware reaches the server.
 
+## What 2.3 adds
+
+- **12 machine profiles** (`docs/PROFILES.md`): CNC lathe and VMC, manual lathe or mill, mechanical
+  punch press, hydraulic press, injection moulder, welder, air compressor, bandsaw or grinder,
+  power loom, pump or blower, packaging conveyor. A profile sets the classifier weights, timing,
+  accelerometer range and what counts as a part: strokes from impact peaks on a flywheel press, platen
+  movement (not heater current) on a moulder, arc time from the mains current alone on a welder,
+  dry-run cavitation on a pump, ISO 20816-3 velocity and zone for rotating machines.
+- **One source**: `server/machine_profiles.json`; `tools/gen_machine_profiles.py` writes the firmware header.
+- **Setup wizard** on every dashboard card (machine type, how to fit the sensors, 3-step calibration)
+  and profile-native KPIs: parts and cycle against the golden cycle, Arc-On %, load duty and night-leak
+  cost, ISO zone badge, idle barrel-heater waste, loom stops per hour.
+- **Simulator**: `python3 sim/virtual_factory.py --profiles all`.
+
 ## Folders
 
 | Folder | Contents |
@@ -50,11 +64,13 @@ simulator type `help`: `idle lathe`, `detach press`, `dropout cnc 120`,
 | `docs/DAY1_BRINGUP.md` | flashing, setup portal, wiring doctor, calibration |
 | `docs/AUDIT.md` | what changed in 2.1 and why; core 2.x vs 3.x notes |
 | `docs/ACCURACY.md` | 2.2 engine: how it decides, measured error, limits, what is still untested |
+| `docs/PROFILES.md` | 2.3 machine profiles: the twelve, what each changes, wizard, limits |
 | `hardware/` | breadboard wiring diagram and its generator |
 | `hardware/v2/` | USB-powered PCB: schematic, routed layout, BOM, fabrication files |
 | `firmware/monitor/` | ESP32-S3 firmware; `monitor_core.h` is hardware-independent |
 | `firmware/test/` | PC tests for the core logic |
 | `server/` | dashboard, database, alerts (Python standard library only) |
+| `tools/` | `gen_machine_profiles.py`: firmware profile header from the shared JSON |
 | `sim/` | virtual factory that posts to the real server |
 
 ## Tests
@@ -63,6 +79,8 @@ simulator type `help`: `idle lathe`, `detach press`, `dropout cnc 120`,
 g++ -std=c++17 -I firmware/monitor firmware/test/test_core.cpp -o core_test && ./core_test
 cd server && python3 -m unittest -v && cd ..
 python3 -m unittest -v sim/test_sim.py     # about 25 s: it runs the real FFT and engine in Python
+python3 -m unittest -v sim/test_profiles_sim.py sim/test_profile_machines.py   # the 12 profiles, about 40 s
+python3 tools/gen_machine_profiles.py --check
 ```
 
 Smoke test with the server on port 8765 and the simulator signing its uploads:

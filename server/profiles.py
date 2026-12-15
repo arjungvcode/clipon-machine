@@ -34,7 +34,7 @@ def iso_zone(vel_mm_s, group):
 def public(p):
     """What the setup wizard shows."""
     keys = ("id", "name", "accel_range_g", "recommended_rb_ohms", "ct_guide", "mounting_guide",
-            "idle_grace_s", "cal_step_s", "cycle_mode", "iso_group", "labels", "rules", "kpi")
+            "idle_grace_s", "cal_step_s", "cal_hint", "cycle_mode", "iso_group", "labels", "rules", "kpi")
     return {k: p[k] for k in keys}
 
 

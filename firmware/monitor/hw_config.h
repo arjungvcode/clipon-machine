@@ -5,7 +5,7 @@
 #pragma once
 #include <stdint.h>
 
-#define FW_VERSION "2.2.0"
+#define FW_VERSION "2.3.0"
 
 // ---- pins (ESP32-S3) ----
 constexpr int PIN_CT = 4;    // ADC1_CH3. Never an ADC2 pin: ADC2 stops working with Wi-Fi on.

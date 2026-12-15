@@ -6,7 +6,9 @@ order of operations are the same on purpose. test_sim.py checks the numbers the 
 tests print (band separation, HMAC) so a drift shows up as a failing test.
 """
 import cmath
+import json
 import math
+import os
 
 OFF, IDLE, ACTIVE, FAULT, DETACHED = range(5)
 STATE_NAMES = ("OFF", "IDLE", "ACTIVE", "FAULT", "DETACHED")
@@ -29,6 +31,7 @@ CAL_MIN_SAMPLES = 8
 CAL_SETTLE_S = 5.0
 
 FLT_MOTOR_STALL_JAM, FLT_GHOST_ACTIVE_DRY_RUN, FLT_TOOL_BEARING_WEAR = 1, 2, 4
+FLT_DRY_RUN_CAVITATION, FLT_DOUBLE_HIT = 8, 16
 FAULT_NAMES = {1: "MOTOR_STALL_JAM", 2: "GHOST_ACTIVE_DRY_RUN", 4: "TOOL_BEARING_WEAR",
                8: "DRY_RUN_CAVITATION", 16: "DOUBLE_HIT"}
 
@@ -52,11 +55,20 @@ _HANN = [0.5 - 0.5 * math.cos(2 * math.pi * i / BAND_FFT_N) for i in range(BAND_
 _TWIDDLE_OK = True
 
 
+ISO_MIN_HZ = 10.0
+IMPACT_MIN_MG, IMPACT_NOISE_RATIO = 40.0, 4.5
+
+
+def velocity_mm_s(a_mg, f_hz):
+    """RMS velocity of an acceleration of a_mg RMS at f_hz: V = A_g * 9806.65 / (2 pi f)."""
+    return a_mg * 9.80665 / (2 * math.pi * f_hz) if f_hz > 0 else 0.0
+
+
 def analyze_bands(axes, sample_hz, shock_ratio=SHOCK_RATIO):
     """axes: three lists of n samples in mg, n a multiple of 256. Port of analyzeBands()."""
     n = len(axes[0])
     out = {"low": 0.0, "mid": 0.0, "high": 0.0, "work": 0.0, "gated": 0.0, "shock": False,
-           "fine": [0.0] * 4, "peak_hz": 0.0}
+           "fine": [0.0] * 4, "peak_hz": 0.0, "vel": 0.0}
     if n < BAND_FFT_N or sample_hz <= 0:
         return out
     segs = n // BAND_FFT_N
@@ -89,10 +101,16 @@ def analyze_bands(axes, sample_hz, shock_ratio=SHOCK_RATIO):
                work=math.sqrt(mid + high), fine=[math.sqrt(v) for v in fine], peak_hz=peak_hz)
     out["shock"] = out["low"] > SHOCK_MIN_MG and out["low"] > shock_ratio * out["work"]
     out["gated"] = 0.0 if out["shock"] else out["work"]
+    v2 = 0.0   # ISO 20816-3: RMS velocity from the bins at or above 10 Hz
+    for i in range(1, BAND_FFT_N // 2):
+        f = i * bin_hz
+        if f >= ISO_MIN_HZ:
+            v2 += power[i] * (9.80665 / (2 * math.pi * f)) ** 2
+    out["vel"] = math.sqrt(v2)
     return out
 
 
-def detect_impacts(axes, sample_hz, floor_shock):
+def detect_impacts(axes, sample_hz, floor_shock, min_mg=IMPACT_MIN_MG):
     """Port of detectImpacts(): brief sharp bursts in the second difference. Returns (count, peak)."""
     n = len(axes[0])
     if n < 64 or n > BAND_FFT_N * 4 or sample_hz <= 0 or floor_shock:
@@ -106,7 +124,7 @@ def detect_impacts(axes, sample_hz, floor_shock):
             s2 += d * d
         v.append(math.sqrt(s2))
     quiet = sorted(v)[m // 2]
-    thr = max(40.0, 4.5 * quiet)
+    thr = max(min_mg, IMPACT_NOISE_RATIO * quiet)
     gap = int(0.04 * sample_hz) + 1
     max_width = int(0.030 * sample_hz) + 1
     count, peak_all, i = 0, 0.0, 0
@@ -212,12 +230,13 @@ def feat_sigma(c, k):
     return max(s, FEAT_FLOOR[k], FEAT_REL[k] * abs(c["mean"][k]))
 
 
-def class_distance(f, c):
-    return sum(FEAT_W[k] * ((f[k] - c["mean"][k]) / feat_sigma(c, k)) ** 2 for k in range(NFEAT))
+def class_distance(f, c, w=FEAT_W):
+    return sum(w[k] * ((f[k] - c["mean"][k]) / feat_sigma(c, k)) ** 2 for k in range(NFEAT) if w[k] > 0)
 
 
-def build_model(off, idle, active):
-    """Port of buildModel(). Returns (model or None, message)."""
+def build_model(off, idle, active, w=None, relaxed=False):
+    """Port of buildModel(). Returns (model or None, message). w: a profile's fusion weights;
+    relaxed: skip the idle-vs-working check (impact- and heater-decided profiles)."""
     if min(off.n, idle.n, active.n) < CAL_MIN_SAMPLES:
         return None, "too few good readings in a step: check sensors and repeat it"
     gap = idle.mean[F_IRMS] - off.mean[F_IRMS]
@@ -225,10 +244,11 @@ def build_model(off, idle, active):
         return None, ("idle current is too close to off current: is the CT around one "
                       "live conductor, with the jaws closed?")
     m = {"c": [centroid_of(off), centroid_of(idle), centroid_of(active)],
+         "w": tuple(w) if w else FEAT_W,
          "idle_amps": idle.mean[F_IRMS], "active_amps": active.mean[F_IRMS],
          "on_amps": off.mean[F_IRMS] + 0.4 * gap, "off_amps": off.mean[F_IRMS] + 0.25 * gap}
-    if (class_distance(m["c"][2]["mean"], m["c"][1]) < 12 or
-            class_distance(m["c"][1]["mean"], m["c"][2]) < 12):
+    if not relaxed and (class_distance(m["c"][2]["mean"], m["c"][1], m["w"]) < 12 or
+                        class_distance(m["c"][1]["mean"], m["c"][2], m["w"]) < 12):
         return None, ("idle and working look the same on both sensors: move the "
                       "accelerometer closer to the tool or spindle bearing")
     return m, "ok"
@@ -236,7 +256,8 @@ def build_model(off, idle, active):
 
 def classify(f, m):
     """Returns (state, confidence 0-100, posterior [p_off, p_idle, p_active])."""
-    d = [class_distance(f, c) for c in m["c"]]
+    w = m.get("w", FEAT_W)
+    d = [class_distance(f, c, w) for c in m["c"]]
     dmin = min(d)
     best = d.index(dmin)
     p = [math.exp(-(x - dmin) / 2) for x in d]
@@ -288,7 +309,7 @@ class StateEngine:
             return self.c.off_entry_ms
         return self.c.idle_grace_ms if frm == ACTIVE else self.c.on_entry_ms
 
-    def update(self, now_ms, dt_s, f, m, watts):
+    def update(self, now_ms, dt_s, f, m, watts, force=-1):
         cr = {"s": [0.0] * 3, "ws": [0.0] * 3}
         self.cls = classify(f, m)
         self.raw = self.cls[0]
@@ -310,6 +331,9 @@ class StateEngine:
         if self.masked:
             self.raw = IDLE
             self.inrush_peak = max(self.inrush_peak, f[F_IRMS])
+        elif on and force >= IDLE:
+            self.raw = force   # the profile knows better (impacts, heater trap)
+            self.low_conf_s = 0.0
         elif on and self.cls[1] < self.c.min_confidence:
             self.raw = self.state
             self.low_conf_s += dt_s
@@ -472,9 +496,11 @@ class FaultMatrix:
         self.stall_ratio, self.stall_vib_frac, self.stall_ms = 1.5, 0.35, 2000
         self.dry_amps_frac, self.dry_vib_frac, self.dry_min_high_gap = 0.6, 0.3, 10.0
         self.dry_ms, self.clear_ms = 10000, 3000
+        self.air_cut, self.cavitation = True, False
+        self.cav_amps_drop, self.cav_high_rise, self.cav_ms = 0.25, 0.40, 5000
         self.wear = WearTracker()
-        self.stall = self.dry = False
-        self.t = {"stall_on": 0, "stall_off": 0, "dry_on": 0, "dry_off": 0}
+        self.stall = self.dry = self.cav = False
+        self.t = {"stall_on": 0, "stall_off": 0, "dry_on": 0, "dry_off": 0, "cav_on": 0, "cav_off": 0}
 
     def _step(self, name, cond, dt_ms, need):
         on, off = self.t[name + "_on"], self.t[name + "_off"]
@@ -492,7 +518,7 @@ class FaultMatrix:
 
     def flags(self):
         return ((FLT_MOTOR_STALL_JAM if self.stall else 0) | (FLT_GHOST_ACTIVE_DRY_RUN if self.dry else 0) |
-                (FLT_TOOL_BEARING_WEAR if self.wear.flag else 0))
+                (FLT_TOOL_BEARING_WEAR if self.wear.flag else 0) | (FLT_DRY_RUN_CAVITATION if self.cav else 0))
 
     def update(self, dt_ms, state, masked, active_pct, f, m):
         off, idle, act = m["c"]
@@ -508,7 +534,12 @@ class FaultMatrix:
         dry = (live and not self.stall and hi_gap >= self.dry_min_high_gap and
                m["active_amps"] > m["idle_amps"] and gate <= f[F_IRMS] <= self.stall_ratio * top and
                f[F_VHIGH] <= idle["mean"][F_VHIGH] + self.dry_vib_frac * hi_gap)
-        self._step("dry", dry, dt_ms, self.dry_ms)
+        self._step("dry", dry and self.air_cut, dt_ms, self.dry_ms)
+        # Pump starved of liquid: current falls while broadband high-band vibration rises.
+        cav = (live and self.cavitation and m["active_amps"] > 0 and act["mean"][F_VHIGH] > 0 and
+               f[F_IRMS] < (1.0 - self.cav_amps_drop) * m["active_amps"] and
+               f[F_VHIGH] > (1.0 + self.cav_high_rise) * act["mean"][F_VHIGH])
+        self._step("cav", cav, dt_ms, self.cav_ms)
         self.wear.update(dt_ms / 1000.0, state == ACTIVE and not masked and active_pct >= 90.0,
                          f[F_IRMS], f[F_VHIGH])
         return self.flags()
@@ -569,6 +600,290 @@ class StartupForensics:
             self.capturing = False
             self.starts += 1
         return done
+
+
+# ---------- machine profiles (firmware/monitor/machine_profiles.h, server/machine_profiles.json) ----------
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(_HERE, "..", "server", "machine_profiles.json"), encoding="utf-8") as _fh:
+    PROFILE_DOC = json.load(_fh)
+PROFILES_BY_ID = {p["id"]: p for p in [PROFILE_DOC["generic"]] + PROFILE_DOC["profiles"]}
+PROFILE_ORDER = [p["id"] for p in PROFILE_DOC["profiles"]]
+ISO_LIMITS = PROFILE_DOC["iso_20816_3_mm_s"]
+RULE_HEATER_TRAP, RULE_FLYWHEEL, RULE_CAVITATION, RULE_NIGHT_LEAK, RULE_AIR_CUT, RULE_DOUBLE_HIT = (
+    "heater_trap_filter", "flywheel_impact_primary", "dry_run_cavitation", "night_leak_audit",
+    "air_cut_detector", "double_hit_watch")
+
+
+def profile(pid):
+    return PROFILES_BY_ID[pid]
+
+
+def profile_weights(p):
+    return (p["w_i_rms"], p["w_i_std"], p["w_i_crest"], p["w_vib_low"], p["w_vib_mid"], p["w_vib_high"])
+
+
+def iso_zone(vel_mm_s, group):
+    """ISO 20816-3 zone A-D, or "" when the profile has no ISO group (NA)."""
+    lim = ISO_LIMITS.get(group)
+    if not lim:
+        return ""
+    return "A" if vel_mm_s < lim[0] else "B" if vel_mm_s < lim[1] else "C" if vel_mm_s < lim[2] else "D"
+
+
+class StrokeCounter:
+    """Port of StrokeCounter: counts impact peaks, fills the strokes that fell into the
+    accelerometer's blind gaps from the machine's own period."""
+    HIST, MAX_FILL = 8, 6
+
+    def __init__(self, thr_mg=1500.0, refractory_ms=250):
+        self.thr, self.refr = thr_mg, refractory_ms
+        self.armed, self.seen_flag, self.double_now = True, False, False
+        self.dh, self.dh_pos = [False] * 20, 0
+        self.last_ms = self.count = self.seen_n = self.period_ms = 0
+        self.iv, self.early = [], []
+
+    def feed(self, axes, n, hz, t0_ms):
+        if n <= 0 or hz <= 0:
+            return 0
+        mean = [sum(a[:n]) / n for a in axes]
+        before = self.count
+        self.armed = True
+        for i in range(n):
+            mag = math.sqrt(sum((axes[a][i] - mean[a]) ** 2 for a in range(3)))
+            t = t0_ms + int(i * 1000.0 / hz)
+            if self.armed and mag >= self.thr:
+                self.armed = False
+                if self.seen_flag and t - self.last_ms < self.refr:
+                    if t - self.last_ms >= 40:
+                        self.double_now = True
+                else:
+                    self._on_stroke(t)
+            elif not self.armed and mag < 0.5 * self.thr:
+                self.armed = True
+        return self.count - before
+
+    def _estimate(self):
+        if len(self.iv) < 2:
+            return 0
+        lo = min(self.iv)
+        v = sorted(x for x in self.iv if x <= lo + lo * 3 // 10)
+        return v[len(v) // 2]
+
+    def _multiple(self, interval, period):
+        if period == 0:
+            return 1
+        k = (interval + period // 2) // period
+        if k < 2 or k > self.MAX_FILL:
+            return 1
+        return k if abs(interval - k * period) <= period // 5 else 1
+
+    def _on_stroke(self, t):
+        self.dh[self.dh_pos] = self.double_now
+        self.dh_pos = (self.dh_pos + 1) % 20
+        self.double_now = False
+        self.seen_n += 1
+        if not self.seen_flag:
+            self.seen_flag, self.last_ms, self.count = True, t, 1
+            return
+        iv = t - self.last_ms
+        self.last_ms = t
+        p = self.period_ms or self._estimate()
+        if p and iv > p * (self.MAX_FILL + 1):   # the press stopped and started again
+            self.count += 1
+            return
+        if len(self.iv) < self.HIST:
+            self.iv.append(iv)
+        else:
+            self.iv = self.iv[1:] + [iv]
+        if len(self.early) < 4:
+            self.early.append(iv)
+        if len(self.iv) == 4 and not self.period_ms:
+            self.period_ms = self._estimate()
+            self.count = 1 + sum(self._multiple(x, self.period_ms) for x in self.early)
+            return
+        if self.period_ms:
+            self.period_ms = self._estimate()
+        self.count += self._multiple(iv, self.period_ms)
+
+    def any(self):
+        return self.seen_flag
+
+    def double_hit(self):
+        return sum(self.dh) >= 2
+
+    def reset(self):
+        self.__init__(self.thr, self.refr)
+
+
+class ArcTracker:
+    """Port of ArcTracker: arc time from the welder's mains current (fractional, from RMS^2)."""
+
+    def __init__(self):
+        self.configure(1e9, 1e9, 1000)
+
+    def configure(self, on_amps, off_amps, min_bead_ms, merge_ms=300, idle_amps=0.0, arc_amps=0.0):
+        self.on, self.off, self.min_bead, self.merge, self.idle = on_amps, off_amps, min_bead_ms, merge_ms, idle_amps
+        self.level0 = arc_amps
+        self.level = arc_amps if arc_amps > on_amps else on_amps * 2
+        self.arc = self.in_bead = False
+        self.bead_start = self.last_arc = self.beads = 0
+        self.arc_s = self.powered_s = 0.0
+
+    def update(self, now_ms, amps, dt_s, powered):
+        if powered:
+            self.powered_s += dt_s
+        arc = amps >= self.off if self.arc else amps >= self.on
+        if arc and self.arc:
+            self.level += 0.1 * (amps - self.level)
+        if powered and self.level > self.idle:
+            q = (amps * amps - self.idle ** 2) / (self.level ** 2 - self.idle ** 2)
+            q = 0.0 if q < 0.03 else min(q, 1.0)
+            self.arc_s += q * dt_s
+        if arc:
+            if not self.in_bead:
+                self.in_bead, self.bead_start = True, now_ms - int(dt_s * 1000)
+            self.last_arc = now_ms
+        elif self.in_bead and now_ms - self.last_arc >= self.merge:
+            if self.last_arc - self.bead_start >= self.min_bead:
+                self.beads += 1
+            self.in_bead = False
+        self.arc = arc
+
+    def arc_on_pct(self):
+        return 100.0 * self.arc_s / self.powered_s if self.powered_s > 0 else 0.0
+
+    def reset(self):
+        self.configure(self.on, self.off, self.min_bead, self.merge, self.idle, self.level0)
+
+
+class ProfileRuntime:
+    """Port of ProfileRuntime: everything a machine profile changes, in one place."""
+
+    def __init__(self, pid="GENERIC"):
+        self.begin(pid)
+
+    def begin(self, pid):
+        self.p = profile(pid)
+        self.pid = pid
+        self.mode = self.p["cycle_mode"]
+        self.rules = set(self.p["rules"])
+        self.strokes = StrokeCounter(self.p["impact_min_g"] * 1000.0, self.p["min_cycle_ms"] or 250)
+        self.cycles = CycleCounter()
+        self.arcs = ArcTracker()
+        self.m = None
+        self.mech_mg = 1e9
+        self.reset_counters()
+
+    def set_legacy_source(self, src):   # GENERIC: the 2.2 "cycsrc" setting
+        if self.p["cycle_mode"] == "ACTIVITY":
+            self.mode = {1: "CURRENT_PULSE", 2: "PERIODIC_SHOCK"}.get(src, "ACTIVITY")
+            self._configure_cycles()
+
+    def set_model(self, m):
+        self.m = m
+        gap = m["active_amps"] - m["idle_amps"]
+        r = self.p["cycle_threshold_ratio"]
+        self.arcs.configure(m["idle_amps"] + r * gap, m["idle_amps"] + (r - 0.15) * gap,
+                            self.p["min_cycle_ms"] or 1000, 300, m["idle_amps"], m["active_amps"])
+        iw, aw = _work(m["c"][1]["mean"]), _work(m["c"][2]["mean"])
+        self.mech_mg = iw + max(10.0, 0.3 * (aw - iw))
+        self._configure_cycles()
+
+    def reset_counters(self):
+        self.cycles = CycleCounter()
+        self._configure_cycles()
+        self.strokes.reset()
+        self.arcs.reset()
+        self.stops, self.heater_ws = 0, 0.0
+        self.last_mech, self.mech_seen, self.prev = 0, False, OFF
+
+    def _configure_cycles(self):
+        c = self.cycles
+        c.min_cycle_ms = self.p["min_cycle_ms"] or 3000
+        c.min_rel_span = self.p["cycle_threshold_ratio"]
+        if self.mode == "CURRENT_PULSE":
+            c.min_span = 0.3
+        elif self.mode == "PERIODIC_SHOCK":
+            c.min_span = 10.0
+        else:
+            c.min_span, c.min_rel_span = 0.5, 0.3
+
+    def ct_only(self):
+        return all(self.p[k] <= 0 for k in ("w_vib_low", "w_vib_mid", "w_vib_high"))
+
+    def ct_window_ms(self):
+        return 20 if self.mode == "ACCEL_IMPACT" else 200
+
+    def event_driven(self):
+        return bool(self.rules & {RULE_FLYWHEEL, RULE_HEATER_TRAP})
+
+    def on_ct(self, now_ms, amps, dt_s, powered, enabled):
+        if self.mode == "ARC_BURST":
+            self.arcs.update(now_ms, amps, dt_s, powered)
+        if self.mode == "CURRENT_PULSE":
+            self.cycles.update(now_ms, amps, enabled)
+
+    def on_capture(self, t0_ms, end_ms, axes, n, hz, work_mg, enabled):
+        if self.mode == "ACCEL_IMPACT" and enabled:
+            self.strokes.feed(axes, n, hz, t0_ms)
+        if self.mode == "PERIODIC_SHOCK":
+            self.cycles.update(end_ms, work_mg, enabled)
+        if enabled and self.m and work_mg >= self.mech_mg:
+            self.last_mech, self.mech_seen = end_ms, True
+
+    def mech_recent(self, now_ms):
+        return self.mech_seen and now_ms - self.last_mech < self.p["idle_grace_s"] * 1000
+
+    def gate(self, now_ms, powered):
+        """Override of the engine's verdict (IDLE or ACTIVE) or -1."""
+        if not powered:
+            return -1
+        if RULE_FLYWHEEL in self.rules:
+            hold = max(self.p["idle_grace_s"] * 1000, 3 * self.strokes.period_ms)
+            return ACTIVE if self.strokes.any() and now_ms - self.strokes.last_ms < hold else IDLE
+        if RULE_HEATER_TRAP in self.rules:
+            return ACTIVE if self.mech_recent(now_ms) else IDLE
+        return -1
+
+    def on_tick(self, now_ms, dt_s, state, masked, active_score, watts):
+        if self.mode == "ACTIVITY":
+            self.cycles.update(now_ms, active_score, state != OFF and not masked)
+        if self.mode == "RHYTHM_TICK" and self.prev == ACTIVE and state != ACTIVE:
+            self.stops += 1
+        if RULE_HEATER_TRAP in self.rules and state == IDLE and not self.mech_recent(now_ms):
+            self.heater_ws += watts * dt_s
+        self.prev = state
+
+    def count(self):
+        return {"ACCEL_IMPACT": lambda: self.strokes.count, "ARC_BURST": lambda: self.arcs.beads,
+                "RHYTHM_TICK": lambda: self.stops, "NONE": lambda: 0}.get(self.mode, lambda: self.cycles.count)()
+
+    def last_cycle_ms(self):
+        return self.strokes.period_ms if self.mode == "ACCEL_IMPACT" else self.cycles.last_cycle_ms
+
+    def flags(self):
+        return FLT_DOUBLE_HIT if RULE_DOUBLE_HIT in self.rules and self.strokes.double_hit() else 0
+
+    def engine_config(self):
+        return EngineConfig(idle_grace_ms=2000 if self.event_driven() else self.p["idle_grace_s"] * 1000,
+                            inrush_mask_ms=int(self.p["inrush_mask_s"] * 1000))
+
+    def configure_faults(self, fm):
+        fm.air_cut = RULE_AIR_CUT in self.rules
+        fm.cavitation = RULE_CAVITATION in self.rules
+
+    def knock_min_mg(self):
+        return self.p["setup_knock_min_g"] * 1000.0
+
+    def shock_ratio(self):
+        return self.p["shock_ratio"] if self.p["shock_ratio"] > 0 else 1e9
+
+    def relaxed_model(self):
+        return self.event_driven()
+
+    def label(self, state_name):
+        return self.p["labels"].get(state_name, state_name)
 
 
 # ---------- HMAC-SHA256 (stdlib hmac; the firmware has its own implementation) ----------

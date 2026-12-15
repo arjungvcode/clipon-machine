@@ -45,7 +45,12 @@
    "air_cut_detector"
   ],
   "kpi": "parts",
-  "cal_step_s": 20
+  "cal_step_s": 20,
+  "cal_hint": {
+   "OFF": "Switch the machine OFF at the isolator (the monitor stays powered).",
+   "IDLE": "Power it ON and leave it idle: spindle or motor running, not cutting.",
+   "ACTIVE": "Run it normally, cutting or working under load."
+  }
  },
  "profiles": [
   {
@@ -81,7 +86,12 @@
     "air_cut_detector"
    ],
    "kpi": "parts",
-   "cal_step_s": 20
+   "cal_step_s": 20,
+   "cal_hint": {
+    "OFF": "Isolator OFF, spindle stopped.",
+    "IDLE": "Power ON, spindle turning, no cut.",
+    "ACTIVE": "Cut a real part with the normal tool and feed."
+   }
   },
   {
    "index": 2,
@@ -116,7 +126,12 @@
     "air_cut_detector"
    ],
    "kpi": "parts",
-   "cal_step_s": 30
+   "cal_step_s": 30,
+   "cal_hint": {
+    "OFF": "Isolator OFF, spindle stopped.",
+    "IDLE": "Power ON, spindle turning, axes still, no cut.",
+    "ACTIVE": "Run a normal machining program with the tool in the cut."
+   }
   },
   {
    "index": 3,
@@ -149,7 +164,12 @@
    },
    "rules": [],
    "kpi": "util",
-   "cal_step_s": 20
+   "cal_step_s": 20,
+   "cal_hint": {
+    "OFF": "Isolator OFF.",
+    "IDLE": "Motor running with the tool clear of the work.",
+    "ACTIVE": "Take a normal cut; keep the tool in the work for the whole step."
+   }
   },
   {
    "index": 4,
@@ -185,7 +205,12 @@
     "double_hit_watch"
    ],
    "kpi": "parts",
-   "cal_step_s": 20
+   "cal_step_s": 20,
+   "cal_hint": {
+    "OFF": "Press switched OFF at the isolator.",
+    "IDLE": "Flywheel turning, clutch NOT engaged: no strokes.",
+    "ACTIVE": "Run strokes continuously at the normal speed. The current barely changes: the accelerometer decides."
+   }
   },
   {
    "index": 5,
@@ -218,7 +243,12 @@
    },
    "rules": [],
    "kpi": "parts",
-   "cal_step_s": 30
+   "cal_step_s": 30,
+   "cal_hint": {
+    "OFF": "Isolator OFF.",
+    "IDLE": "Pump running, ram parked.",
+    "ACTIVE": "Run full press cycles at the normal pressure."
+   }
   },
   {
    "index": 6,
@@ -253,7 +283,12 @@
     "heater_trap_filter"
    ],
    "kpi": "heater",
-   "cal_step_s": 60
+   "cal_step_s": 60,
+   "cal_hint": {
+    "OFF": "Machine OFF at the isolator.",
+    "IDLE": "Power ON with the barrel heaters on and the platen NOT moving. Heater current steps are normal here.",
+    "ACTIVE": "Run complete moulding cycles: platen opens, ejects and closes. This step is long on purpose."
+   }
   },
   {
    "index": 7,
@@ -286,7 +321,12 @@
    },
    "rules": [],
    "kpi": "arc",
-   "cal_step_s": 20
+   "cal_step_s": 20,
+   "cal_hint": {
+    "OFF": "Welder switched OFF.",
+    "IDLE": "Welder ON, trigger released: no arc.",
+    "ACTIVE": "Strike and hold a steady arc for the whole step at your normal current. The accelerometer is not used."
+   }
   },
   {
    "index": 8,
@@ -321,7 +361,12 @@
     "night_leak_audit"
    ],
    "kpi": "compressor",
-   "cal_step_s": 30
+   "cal_step_s": 30,
+   "cal_hint": {
+    "OFF": "Compressor OFF at the isolator.",
+    "IDLE": "Running UNLOADED (motor turning, not compressing): open a drain valve to keep it unloaded if you can.",
+    "ACTIVE": "Running LOADED: use air at the normal rate so the compressor stays loaded. This step is long on purpose."
+   }
   },
   {
    "index": 9,
@@ -356,7 +401,12 @@
     "air_cut_detector"
    ],
    "kpi": "parts",
-   "cal_step_s": 20
+   "cal_step_s": 20,
+   "cal_hint": {
+    "OFF": "Isolator OFF.",
+    "IDLE": "Motor running, blade or wheel free of the work.",
+    "ACTIVE": "Cut or grind real stock with normal feed."
+   }
   },
   {
    "index": 10,
@@ -389,7 +439,12 @@
    },
    "rules": [],
    "kpi": "loom",
-   "cal_step_s": 20
+   "cal_step_s": 20,
+   "cal_hint": {
+    "OFF": "Loom OFF at the isolator.",
+    "IDLE": "Loom powered and stopped, or inching without weaving.",
+    "ACTIVE": "Weave normally at full speed."
+   }
   },
   {
    "index": 11,
@@ -424,7 +479,12 @@
     "dry_run_cavitation"
    ],
    "kpi": "iso",
-   "cal_step_s": 20
+   "cal_step_s": 20,
+   "cal_hint": {
+    "OFF": "Pump or blower OFF.",
+    "IDLE": "Running with the discharge throttled or valve nearly closed (low flow).",
+    "ACTIVE": "Running at the normal duty point with the line full."
+   }
   },
   {
    "index": 12,
@@ -457,7 +517,12 @@
    },
    "rules": [],
    "kpi": "parts",
-   "cal_step_s": 20
+   "cal_step_s": 20,
+   "cal_hint": {
+    "OFF": "Isolator OFF.",
+    "IDLE": "Drive running, belt empty.",
+    "ACTIVE": "Run with a normal load on the belt."
+   }
   }
  ]
 }

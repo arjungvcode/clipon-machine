@@ -70,6 +70,17 @@ class Schema(unittest.TestCase):
         self.assertIn("heater_trap_filter", profiles.get("INJECTION_MOLDER")["rules"])
         self.assertIn("dry_run_cavitation", profiles.get("PUMP_BLOWER")["rules"])
 
+    def test_wizard_text_for_every_profile(self):
+        for pid in profiles.ORDER + ["GENERIC"]:
+            pub = profiles.public(profiles.get(pid))
+            self.assertEqual(set(pub["cal_hint"]), {"OFF", "IDLE", "ACTIVE"}, pid)
+            self.assertTrue(all(len(v) > 10 for v in pub["cal_hint"].values()), pid)
+            self.assertGreaterEqual(pub["cal_step_s"], 20)
+        with open(os.path.join(ROOT, "server", "dashboard.html"), encoding="utf-8") as fh:
+            page = fh.read()
+        for marker in ("Setup wizard", "/api/profiles", "/profile`", "m.kpis", "state_label"):
+            self.assertIn(marker, page)
+
     def test_iso_zones(self):
         self.assertEqual([profiles.iso_zone(v, "RIGID") for v in (1.0, 1.4, 2.8, 4.4, 4.5)],
                          ["A", "B", "C", "C", "D"])
