@@ -125,11 +125,21 @@ const char* accelName(AccelType t) {
   }
 }
 
+static uint8_t rangeG = 8;
+static float lisMgPerDigit = 4.0f;
+
+// ADXL345 DATA_FORMAT: FULL_RES (bit 3) keeps 3.9 mg per LSB at every range; bits 1:0
+// select +-2/4/8/16 g. LIS3DH CTRL_REG4: FS bits 5:4, HR bit 3; mg per digit
+// (12-bit, high resolution) is 2, 4 and 12 at +-4, 8 and 16 g.
+static uint8_t adxlFormat() { return 0x08 | (rangeG == 4 ? 0x01 : rangeG == 8 ? 0x02 : 0x03); }
+static uint8_t lisCtrl4() { return 0x08 | (rangeG == 4 ? 0x10 : rangeG == 8 ? 0x20 : 0x30); }
+static void lisScale() { lisMgPerDigit = rangeG == 4 ? 2.0f : rangeG == 8 ? 4.0f : 12.0f; }
+
 static bool setupAdxl(uint8_t addr) {
   const bool fast = I2C_HZ >= 400000;
   return writeReg(addr, 0x2D, 0x00) &&                // standby
          writeReg(addr, 0x2C, fast ? 0x0E : 0x0D) &&  // 1600 or 800 samples/s
-         writeReg(addr, 0x31, 0x0B) &&                // full resolution, +-16 g
+         writeReg(addr, 0x31, adxlFormat()) &&        // full resolution, profile range
          writeReg(addr, 0x38, 0x00) &&                // FIFO bypass (clears it)
          writeReg(addr, 0x38, 0x80) &&                // FIFO stream
          writeReg(addr, 0x2D, 0x08);                  // measure
@@ -138,14 +148,27 @@ static bool setupAdxl(uint8_t addr) {
 static bool setupLis(uint8_t addr) {
   const bool fast = I2C_HZ >= 400000;
   return writeReg(addr, 0x20, fast ? 0x97 : 0x77) &&  // 1344 or 400 Hz, XYZ on
-         writeReg(addr, 0x23, 0x28) &&                // +-8 g, high resolution
+         writeReg(addr, 0x23, lisCtrl4()) &&          // profile range, high resolution
          writeReg(addr, 0x24, 0x40) &&                // FIFO enable
          writeReg(addr, 0x2E, 0x00) &&                // bypass clears FIFO
          writeReg(addr, 0x2E, 0x80);                  // stream mode
 }
 
+bool accelSetRange(uint8_t g) {
+  rangeG = (g == 4 || g == 8) ? g : 16;
+  lisScale();
+  if (info.sample_hz <= 0) return false;
+  if (info.type == AccelType::ADXL345)
+    return writeReg(info.addr, 0x2D, 0x00) && writeReg(info.addr, 0x31, adxlFormat()) &&
+           writeReg(info.addr, 0x2D, 0x08);
+  if (info.type == AccelType::LIS3DH) return writeReg(info.addr, 0x23, lisCtrl4());
+  return false;
+}
+uint8_t accelRange() { return rangeG; }
+
 AccelInfo accelProbe() {
   const bool fast = I2C_HZ >= 400000;
+  lisScale();
   info = {AccelType::NONE, 0, 0, 0};
   uint8_t id = 0;
   for (uint8_t addr : {0x53, 0x1D}) {
@@ -198,10 +221,10 @@ bool accelRead(float* x, float* y, float* z, int n, bool& overrun) {
         for (int i = 0; i < chunk && got < n; i++) {
           if (skip > 0) { skip--; continue; }
           const uint8_t* p = b + 6 * i;
-          // 12-bit left-justified, 4 mg per digit at +-8 g
-          x[got] = ((int16_t)(p[0] | p[1] << 8) >> 4) * 4.0f;
-          y[got] = ((int16_t)(p[2] | p[3] << 8) >> 4) * 4.0f;
-          z[got] = ((int16_t)(p[4] | p[5] << 8) >> 4) * 4.0f;
+          // 12-bit left-justified; mg per digit depends on the range
+          x[got] = ((int16_t)(p[0] | p[1] << 8) >> 4) * lisMgPerDigit;
+          y[got] = ((int16_t)(p[2] | p[3] << 8) >> 4) * lisMgPerDigit;
+          z[got] = ((int16_t)(p[4] | p[5] << 8) >> 4) * lisMgPerDigit;
           got++;
         }
         avail -= chunk;

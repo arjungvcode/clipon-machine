@@ -75,6 +75,18 @@ static String portalPage(const Settings& s, const String& error) {
   h += field("turns", "CT turns ratio", String(s.turns, 0), "number");
   h += field("burden", "Burden resistor (ohm)", String(s.burden, 1), "number");
   h += field("apv", "Voltage-output CT rating (A per V)", String(s.ratedApv, 1), "number");
+  h += "<label>Machine type<select name=profile>";
+  for (int i = 0; i < mon::PROFILE_COUNT; i++) {
+    const mon::MachineProfile& p = mon::profileAt(i);
+    h += String("<option value=") + p.id + (s.profile == p.id ? " selected>" : ">") + esc(p.name) + "</option>";
+  }
+  h += "</select></label>";
+  {
+    const mon::MachineProfile& p = mon::profileAt(mon::findProfile(s.profile.c_str()));
+    h += "<p><b>CT:</b> " + esc(p.ct_guide) + "<br><b>Accelerometer:</b> " + esc(p.mounting_guide) +
+         "<br><b>Burden resistor:</b> " + String(p.recommended_rb_ohms) +
+         " ohm recommended (enter the one you fitted above). Changing the type clears the calibration.</p>";
+  }
   h += field("phases", "Phases (1 or 3)", String(s.phases), "number");
   h += field("volts", "Line voltage", String(s.volts, 0), "number");
   h += "<button>Save and restart</button></form>";
@@ -100,7 +112,7 @@ void runPortal(Settings& s) {
   web.on("/save", HTTP_POST, [&]() {
     Settings n = s;
     String err;
-    const char* keys[] = {"ssid", "server", "device", "ct", "turns", "burden", "apv", "phases", "volts"};
+    const char* keys[] = {"ssid", "server", "device", "ct", "turns", "burden", "apv", "phases", "volts", "profile"};
     for (const char* k : keys) {
       if (err.length()) break;
       err = applySetting(n, k, web.arg(k));
@@ -213,7 +225,8 @@ String diagJson(const Snapshot& s) {
 }
 
 static String recordJson(const Record& r, const Snapshot& s) {
-  char b[1024];
+  char b[1280];
+  const char zone[2] = {r.iso_zone >= 'A' && r.iso_zone <= 'D' ? r.iso_zone : 0, 0};
   snprintf(b, sizeof(b),
            "{\"v\":3,\"device\":\"%s\",\"boot\":%lu,\"seq\":%lu,\"age_s\":%lu,"
            "\"off_s\":%.1f,\"idle_s\":%.1f,\"active_s\":%.1f,\"fault_s\":%.1f,"
@@ -222,6 +235,7 @@ static String recordJson(const Record& r, const Snapshot& s) {
            "\"vib_low_hz\":%.1f,\"vib_mid_hz\":%.1f,\"vib_high_hz\":%.1f,"
            "\"cycle_count\":%lu,\"last_cycle_ms\":%lu,"
            "\"inrush_peak_a\":%.2f,\"ramp_ms\":%lu,\"starts\":%lu,\"ramp_timeout\":%s,"
+           "\"profile\":\"%s\",\"arc_s\":%.1f,\"heater_wh\":%.3f,\"vel_rms_mm_s\":%.2f,\"iso_zone\":\"%s\","
            "\"conf\":%u,\"flags\":%u,\"setup_s\":%.1f,\"abandoned_s\":%.1f,\"idle_sub\":\"%s\","
            "\"heap_free\":%lu,\"uptime_s\":%lu,\"reset_reason\":\"%s\","
            "\"state\":\"%s\",\"anomaly\":%s,\"rssi\":%d,\"queued\":%d,\"fw\":\"" FW_VERSION "\","
@@ -233,6 +247,7 @@ static String recordJson(const Record& r, const Snapshot& s) {
            (unsigned long)r.cycles, (unsigned long)r.last_cycle_ms,
            r.inrush_peak_a, (unsigned long)r.ramp_ms, (unsigned long)r.starts,
            r.ramp_timeout ? "true" : "false",
+           mon::profileAt(r.profile).id, r.arc_s, r.heater_wh, r.vel_mm_s, zone,
            (unsigned)r.conf, (unsigned)r.flags, r.setup_s, r.abandoned_s,
            mon::attendName((mon::Attend)r.attend),
            (unsigned long)hal::freeHeap(), (unsigned long)(millis() / 1000), hal::resetReason(),
@@ -354,7 +369,7 @@ static void pollCommand() {
     const int k = body.indexOf("\"cmd\":\"");
     if (k >= 0) {
       const int start = k + 7, end = body.indexOf('"', start);
-      if (end > start && end - start < 20) postCommand(body.substring(start, end).c_str());
+      if (end > start && end - start < 40) postCommand(body.substring(start, end).c_str());
     }
   }
   http.end();

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <utility>
+#include <vector>
 #ifdef NDEBUG
 #error "tests use assert(): do not compile with -DNDEBUG"
 #endif
@@ -1034,6 +1035,438 @@ static void testStartupForensics() {
   }
 }
 
+// ======================= 12 machine profiles =======================
+
+// Replays the firmware's round: a 200 ms current window (800 samples at 4 kHz) then,
+// unless the profile is CT-only, a 256-sample accelerometer capture at 800 Hz.
+struct Lcg {
+  uint32_t s = 12345;
+  float u() { s = s * 1664525u + 1013904223u; return (s >> 8) / 16777216.0f; }
+  float n() { float a = 0; for (int i = 0; i < 6; i++) a += u(); return (a - 3.0f) * 1.41f; }
+};
+
+struct Scenario {  // what the machine does; each test fills these in
+  virtual float amps(double t) = 0;                         // instantaneous RMS level at t
+  virtual void accel(double t0, float* x, float* y, float* z) = 0;  // 256 samples from t0
+  virtual int truth(double t) { (void)t; return -1; }        // State as int, -1 = not scored
+  virtual ~Scenario() {}
+};
+
+struct ProfileRig {
+  int prof;
+  float apv;
+  Lcg rng;
+  bool ct_only;
+  double round_s, ct_s;
+  int ct_n;
+  explicit ProfileRig(const char* id) : prof(findProfile(id)) {
+    assert(prof > 0);
+    apv = 2000.0f / profileAt(prof).recommended_rb_ohms;
+    ProfileRuntime pr;
+    pr.begin(prof);
+    ct_only = pr.ctOnly();
+    ct_s = pr.ctWindowMs() / 1000.0;
+    ct_n = (int)(ct_s * 4000);
+    round_s = ct_only ? ct_s : ct_s + 0.32;
+  }
+  CtWindow ct(Scenario& s, double t) {
+    uint16_t mv[800];
+    for (int k = 0; k < ct_n; k++) {
+      const double tt = t + k / 4000.0;
+      const double v = 1650 + s.amps(tt) * 1.41421 / apv * 1000 * sin(2 * M_PI * 50 * tt) + 3.0 * rng.n();
+      mv[k] = (uint16_t)(v < 0 ? 0 : v);
+    }
+    return ctWindow(mv, (size_t)ct_n, apv, 0.15f, 120, 3050);
+  }
+  VibBands vib(Scenario& s, double t0, float* x, float* y, float* z) {
+    s.accel(t0, x, y, z);
+    const float* axes[3] = {x, y, z};
+    return analyzeBands(axes, 256, 800.0f, ProfileRuntime().shockRatio());
+  }
+  // The three calibration steps, cal_step_s each (20-60 s), the first 5 s of each dropped.
+  FeatModel calibrate(Scenario* off, Scenario* idle, Scenario* active) {
+    FeatureStats st[3];
+    Scenario* sc[3] = {off, idle, active};
+    ProfileRuntime pr;
+    pr.begin(prof);
+    for (int k = 0; k < 3; k++) {
+      FeatureAggregator agg;
+      for (double t = 0; t < profileAt(prof).cal_step_s; t += round_s) {
+        const CtWindow c = ct(*sc[k], t);
+        VibBands vb = {};
+        float x[256], y[256], z[256];
+        if (!ct_only) vb = vib(*sc[k], t + ct_s, x, y, z);
+        if (agg.add((uint32_t)((t + round_s) * 1000), c, vb) && t > 5.0) st[k].add(agg.get());
+      }
+    }
+    ModelResult r = buildModel(st[0], st[1], st[2], profileAt(prof).w, pr.relaxedModel());
+    if (!r.ok) {
+      printf("calibration failed (%s): %s\n", profileAt(prof).id, r.message);
+      for (int k = 0; k < 3; k++) {
+        printf("   step %d n=%d:", k, st[k].n);
+        for (int j = 0; j < NFEAT; j++) printf(" %.2f", st[k].mean[j]);
+        printf("\n");
+      }
+    }
+    assert(r.ok);
+    return r.model;
+  }
+  struct Out {
+    double err_s = 0, scored_s = 0;
+    uint32_t count = 0;
+    float arc_s = 0, powered_s = 0, heater_ws = 0, idle_ws = 0;
+    uint8_t flags = 0;
+    State last = State::OFF;
+    bool ever_active = false;
+    double vel = 0;
+  };
+  Out run(Scenario& s, const FeatModel& m, double t0, double secs, ProfileRuntime& pr, StateEngine& eng,
+          FaultMatrix& fm, FeatureAggregator& agg) {
+    Out o;
+    float x[256], y[256], z[256];
+    uint32_t last_tick = 0;
+    for (double t = t0; t + round_s <= t0 + secs + 1e-9; t += round_s) {
+      const CtWindow c = ct(s, t);
+      const uint32_t ct_end = (uint32_t)((t + ct_s) * 1000);
+      const bool enabled = eng.powered() && !eng.masked();
+      pr.onCt(ct_end, c.amps, (float)round_s, c.amps >= m.on_amps, enabled);
+      VibBands vb = {};
+      if (!ct_only) {
+        vb = vib(s, t + ct_s, x, y, z);
+        const float* axes[3] = {x, y, z};
+        pr.onCapture(ct_end, (uint32_t)((t + round_s) * 1000), axes, 256, 800.0f, vb, enabled);
+        o.vel = vb.vel_mm_s;
+      }
+      const uint32_t now = (uint32_t)((t + round_s) * 1000);
+      if (!agg.add(now, c, vb)) continue;
+      const float dt = last_tick ? (now - last_tick) / 1000.0f : 1.0f;
+      last_tick = now;
+      const Features f = agg.get();
+      const Classification cl = classify(f, m);
+      const float watts = 415 * 1.732f * f.v[F_IRMS] * 0.8f;
+      const Credit cr = eng.update(now, dt, f, m, watts, pr.gate(now, cl, eng.powered() || f.v[F_IRMS] >= m.on_amps));
+      o.idle_ws += cr.ws[1];
+      fm.update((uint32_t)(dt * 1000), eng.state(), eng.masked(), 100 * eng.activeScore(), f, m);
+      pr.onTick(now, dt, eng.state(), eng.masked(), eng.activeScore(), watts);
+      const int tr = s.truth(t);
+      if (tr >= 0) { o.scored_s += dt; if ((int)eng.state() != tr) o.err_s += dt; }
+      if (eng.state() == State::ACTIVE) o.ever_active = true;
+    }
+    o.count = pr.count();
+    o.arc_s = pr.arcS();
+    o.powered_s = pr.arcs().poweredS();
+    o.heater_ws = pr.heaterWs();
+    o.flags = fm.flags() | pr.flags();
+    o.last = eng.state();
+    return o;
+  }
+};
+
+struct Tools {  // engine, faults, aggregator and runtime configured from a profile
+  ProfileRuntime pr;
+  StateEngine eng;
+  FaultMatrix fm;
+  FeatureAggregator agg;
+  Tools(int prof, const FeatModel& m) {
+    pr.begin(prof);
+    pr.setModel(m);
+    eng.configure(pr.engineConfig(EngineConfig()));
+    fm.configure(pr.faultConfig(FaultConfig()), WearConfig());
+  }
+};
+
+static void fillTone(float* v, double t0, float rms_mg, float hz, float phase = 0) {
+  for (int i = 0; i < 256; i++) v[i] += rms_mg * 1.41421f * sinf((float)(2 * M_PI * hz * (t0 + i / 800.0)) + phase);
+}
+static void base(float* x, float* y, float* z, Lcg& r, float noise) {
+  for (int i = 0; i < 256; i++) { x[i] = 20 + noise * r.n(); y[i] = -15 + noise * r.n(); z[i] = 1000 + noise * r.n(); }
+}
+
+static void testProfileTable() {
+  assert(PROFILE_COUNT == 13);
+  const char* ids[12] = {"CNC_LATHE", "CNC_VMC", "MANUAL_LATHE_MILL", "MECHANICAL_PUNCH_PRESS", "HYDRAULIC_PRESS",
+                         "INJECTION_MOLDER", "WELDER_ARC_MIG_TIG", "AIR_COMPRESSOR", "BANDSAW_GRINDER",
+                         "POWER_LOOM", "PUMP_BLOWER", "PACKAGING_CONVEYOR"};
+  for (int i = 0; i < 12; i++) {
+    assert(findProfile(ids[i]) == i + 1);
+    const MachineProfile& p = profileAt(i + 1);
+    assert(p.accel_range_g == 4 || p.accel_range_g == 8 || p.accel_range_g == 16);
+    assert(p.recommended_rb_ohms > 0 && strlen(p.mounting_guide) > 20 && p.w[0] > 0);
+  }
+  assert(findProfile("NOPE") == -1 && profileAt(99).id == MACHINE_PROFILES[0].id);
+  assert(!strcmp(profileAt(findProfile("AIR_COMPRESSOR")).label_active, "LOADED"));
+  assert(!strcmp(profileAt(findProfile("WELDER_ARC_MIG_TIG")).label_idle, "ARC_OFF"));
+  assert(isoZone(1.0f, IsoGroup::RIGID) == 'A' && isoZone(2.0f, IsoGroup::RIGID) == 'B');
+  assert(isoZone(4.0f, IsoGroup::RIGID) == 'C' && isoZone(5.0f, IsoGroup::RIGID) == 'D');
+  assert(isoZone(4.0f, IsoGroup::FLEXIBLE) == 'B' && isoZone(9.0f, IsoGroup::NA) == '-');
+}
+
+// ---- 1. injection molder: barrel heaters switching are not production ----
+struct Molder : Scenario {
+  Lcg r;
+  int mode = 0;          // 0 off, 1 idle with heaters cycling, 2 producing, 3 calibration-producing
+  double t_prod = 0;     // when production started
+  bool heater(double t) const { return fmod(t, 50.0) < 20.0; }   // 18 A bank, 20 s on / 30 s off
+  bool burst(double t) const { return mode >= 2 && fmod(t - t_prod, 30.0) < 3.0; }  // open, eject, close
+  bool inject(double t) const { return mode >= 2 && fmod(t - t_prod, 30.0) >= 3.0 && fmod(t - t_prod, 30.0) < 9.0; }
+  float amps(double t) override {
+    if (mode == 0) return 0;
+    return 6.0f + (heater(t) ? 18.0f : 0) + (inject(t) ? 8.0f : 0) + (burst(t) ? 3.0f : 0);
+  }
+  void accel(double t0, float* x, float* y, float* z) override {
+    base(x, y, z, r, 3);
+    if (mode == 0) return;
+    fillTone(x, t0, 15, 58.6f);   // hydraulic pump hum, always there when powered
+    if (burst(t0)) { fillTone(y, t0, 300, 71.9f); fillTone(z, t0, 150, 181.3f); }
+    else if (inject(t0)) fillTone(y, t0, 40, 71.9f);
+  }
+  int truth(double t) override { return mode == 1 ? 1 : mode == 2 ? (t - t_prod > 3 ? 2 : -1) : -1; }
+};
+
+static void testMolderHeaterTrap() {
+  ProfileRig rig("INJECTION_MOLDER");
+  Molder off, idle, act;
+  idle.mode = 1;
+  act.mode = 3;
+  const FeatModel m = rig.calibrate(&off, &idle, &act);
+  Molder mc;
+  mc.mode = 1;
+  Tools tl(rig.prof, m);
+  // 10 minutes powered with the heater bank switching: current steps of 18 A, no platen movement
+  ProfileRig::Out o = rig.run(mc, m, 0, 600, tl.pr, tl.eng, tl.fm, tl.agg);
+  printf("  injection molder, 10 min heater cycling: state error %.2f%%, heater energy %.2f kWh of %.2f kWh idle\n",
+         100 * o.err_s / o.scored_s, o.heater_ws / 3.6e6, o.idle_ws / 3.6e6);
+  assert(!o.ever_active && o.count == 0);
+  assert(o.err_s / o.scored_s < 0.02);
+  assert(o.heater_ws > 0.9f * o.idle_ws && o.heater_ws > 0);
+  // The naive rule "current above the midpoint means producing" is fooled 40% of the time.
+  int naive = 0, n = 0;
+  for (double t = 0; t < 600; t += 1) { n++; naive += mc.amps(t) > 0.5f * (m.idle_amps + m.active_amps); }
+  assert(naive > n / 4);
+  // Then real production: 30 s cycles with a platen burst each
+  mc.mode = 2;
+  mc.t_prod = 600;
+  const float heat_before = tl.pr.heaterWs();
+  o = rig.run(mc, m, 600, 300, tl.pr, tl.eng, tl.fm, tl.agg);
+  printf("  injection molder, 5 min producing: state error %.2f%%, %u cycles counted (10 run)\n",
+         100 * o.err_s / o.scored_s, (unsigned)o.count);
+  assert(o.last == State::ACTIVE && o.err_s / o.scored_s < 0.02);
+  assert(o.count >= 9 && o.count <= 10);
+  assert(tl.pr.heaterWs() - heat_before < 1.0f);  // producing time is not heater waste
+}
+
+// ---- 2. mechanical punch press: strokes from impacts, current flat ----
+struct Press : Scenario {
+  Lcg r;
+  int mode = 0;            // 0 off, 1 flywheel spinning, 2 stroking
+  double start = 0, period = 1.0, stop = 1e9;
+  float neighbour_mg = 0;  // floor shock from a neighbour, every 2.3 s
+  std::vector<double> hits;  // stroke times
+  std::vector<double> doubles;
+  float amps(double t) override { (void)t; return mode ? 8.0f : 0.0f; }   // the flywheel hides the strokes
+  void accel(double t0, float* x, float* y, float* z) override {
+    base(x, y, z, r, 4);
+    if (mode) fillTone(x, t0, 30, 25.0f);
+    for (int i = 0; i < 256; i++) {
+      const double t = t0 + i / 800.0;
+      for (double h : hits) {
+        const double d = t - h;
+        if (d >= 0 && d < 0.1) {
+          const float e = 2500.0f * expf((float)(-d / 0.012));
+          y[i] += e * sinf((float)(2 * M_PI * 120 * d)) ;
+          z[i] += 0.6f * e * sinf((float)(2 * M_PI * 310 * d));
+        }
+      }
+      if (neighbour_mg > 0) {
+        const double d = fmod(t, 2.3);
+        if (d < 0.4) x[i] += neighbour_mg * expf((float)(-d / 0.08)) * sinf((float)(2 * M_PI * 13.5 * d));
+      }
+    }
+  }
+  void schedule(double from, double to, double p, Lcg& jr, double jitter, bool dbl = false) {
+    for (double t = from; t < to; t += p * (1 + jitter * (jr.u() * 2 - 1))) {
+      hits.push_back(t);
+      if (dbl) hits.push_back(t + 0.09);  // a second hit inside the stroke
+    }
+  }
+};
+
+static void testPressStrokesFromImpacts() {
+  ProfileRig rig("MECHANICAL_PUNCH_PRESS");
+  Lcg jr;
+  Press off, idle, act;
+  idle.mode = act.mode = 1;
+  act.mode = 2;
+  act.schedule(0, 20, 1.0, jr, 0.01);
+  const FeatModel m = rig.calibrate(&off, &idle, &act);
+  assert(fabsf(m.active_amps - m.idle_amps) < 0.3f);  // the current really is flat
+  for (double spm : {60.0, 40.0, 100.0}) {
+    Press p;
+    p.mode = 1;
+    p.neighbour_mg = 400;                    // a 0.4 g press next door the whole time
+    const double per = 60.0 / spm;
+    p.schedule(15, 135, per, jr, 0.01);
+    const size_t truth = p.hits.size();
+    Tools tl(rig.prof, m);
+    ProfileRig::Out o = rig.run(p, m, 0, 155, tl.pr, tl.eng, tl.fm, tl.agg);
+    printf("  punch press %.0f SPM, flat %.1f A: %u strokes counted of %u (%u seen, %u in blind gaps)\n", spm,
+           m.active_amps, (unsigned)o.count, (unsigned)truth, (unsigned)tl.pr.strokes().seen(),
+           (unsigned)tl.pr.strokes().filled());
+    assert(o.count == truth);
+    assert(o.ever_active && o.last == State::IDLE);  // strokes stopped at 135 s: back to idle
+    assert(!(o.flags & FLT_DOUBLE_HIT));
+  }
+  {  // every stroke continuous (no blind gap), proves the detector itself
+    StrokeCounter sc(1500, 250);
+    Press p;
+    p.mode = 1;
+    p.schedule(1, 61, 0.75, jr, 0.02);
+    float x[256], y[256], z[256];
+    for (double t = 0; t < 62; t += 0.32) {
+      p.accel(t, x, y, z);
+      const float* axes[3] = {x, y, z};
+      sc.feed(axes, 256, 800, (uint32_t)(t * 1000));
+    }
+    assert(sc.count() == p.hits.size() && sc.filled() == 0);
+  }
+  {  // a second impact inside each stroke: clutch or brake fault
+    Press p;
+    p.mode = 1;
+    p.schedule(15, 75, 1.0, jr, 0.01, true);
+    Tools tl(rig.prof, m);
+    ProfileRig::Out o = rig.run(p, m, 0, 80, tl.pr, tl.eng, tl.fm, tl.agg);
+    assert(o.flags & FLT_DOUBLE_HIT);
+  }
+}
+
+// ---- 3. welder: arc-on time from the mains current alone ----
+struct Welder : Scenario {
+  int mode = 0;   // 0 off, 1 powered no arc, 2 arcing (calibration), 3 scripted beads
+  float arc_amps = 42.0f;
+  double on_at = 0;
+  std::vector<std::pair<double, double>> beads;   // [start, end)
+  bool arc(double t) const {
+    if (mode == 2) return true;
+    for (auto& b : beads) if (t >= b.first && t < b.second) return true;
+    return false;
+  }
+  float amps(double t) override {
+    if (mode == 0 || (mode == 3 && t < on_at)) return 0;
+    return arc(t) ? arc_amps : 2.5f;
+  }
+  void accel(double, float*, float*, float*) override { assert(!"CT-only: no accelerometer"); }
+};
+
+static void testWelderArcOnPct() {
+  ProfileRig rig("WELDER_ARC_MIG_TIG");
+  assert(rig.ct_only && rig.round_s < 0.25);
+  Welder off, idle, arc;
+  idle.mode = 1;
+  arc.mode = 2;
+  const FeatModel m = rig.calibrate(&off, &idle, &arc);
+  Welder w;
+  w.mode = 3;
+  w.on_at = 10;
+  Lcg r;
+  double t = 15, arc_truth = 0;
+  while (t < 200) {
+    const double len = 1.5 + 7.0 * r.u(), gap = 1.0 + 6.0 * r.u();
+    w.beads.push_back({t, t + len});
+    arc_truth += len;
+    t += len + gap;
+  }
+  w.beads.push_back({205, 205.4});   // a 0.4 s tack: arc time, but not a bead
+  arc_truth += 0.4;
+  Tools tl(rig.prof, m);
+  ProfileRig::Out o = rig.run(w, m, 0, 215, tl.pr, tl.eng, tl.fm, tl.agg);
+  const double powered_truth = 215 - 10;
+  const double pct = 100 * o.arc_s / o.powered_s, pct_truth = 100 * arc_truth / powered_truth;
+  printf("  welder: arc-on %.2f%% measured vs %.2f%% true, %u beads of %u, powered %.1f s of %.1f s\n", pct,
+         pct_truth, (unsigned)o.count, (unsigned)(w.beads.size() - 1), o.powered_s, powered_truth);
+  assert(fabs(pct - pct_truth) < 0.5);
+  assert(o.count == w.beads.size() - 1);
+  assert(fabs(o.powered_s - powered_truth) < 0.5);
+  // Turned down to 30 A (thinner plate): the arc level is relearned, the percentage holds.
+  w.arc_amps = 30.0f;
+  Tools t2(rig.prof, m);
+  o = rig.run(w, m, 0, 215, t2.pr, t2.eng, t2.fm, t2.agg);
+  assert(fabs(100 * o.arc_s / o.powered_s - pct_truth) < 0.8 && o.count == w.beads.size() - 1);
+}
+
+// ---- 4. pump: ISO 20816-3 velocity and dry-run cavitation ----
+struct Pump : Scenario {
+  Lcg r;
+  int mode = 0;   // 0 off, 1 idle (recirculating), 2 running, 3 cavitating
+  float amps(double) override { return mode == 0 ? 0 : mode == 1 ? 4.0f : mode == 2 ? 10.0f : 6.5f; }
+  void accel(double t0, float* x, float* y, float* z) override {
+    base(x, y, z, r, 3);
+    if (mode == 0) return;
+    fillTone(x, t0, mode == 1 ? 20 : 60, 49.2f);
+    const float hi = mode == 1 ? 6 : mode == 2 ? 25 : 60;   // flow noise; bubbles collapsing when cavitating
+    fillTone(y, t0, hi * 0.6f, 151.6f, r.u() * 6.28f);
+    fillTone(z, t0, hi * 0.6f, 233.0f, r.u() * 6.28f);
+    fillTone(y, t0, hi * 0.5f, 311.0f, r.u() * 6.28f);
+  }
+};
+
+static void testPumpIsoAndCavitation() {
+  {  // known sine: 100 mg RMS at 50 Hz -> 3.1217 mm/s RMS, ISO zone C on a rigid mount
+    float x[256] = {}, y[256] = {}, z[256] = {};
+    fillTone(x, 0, 100, 50.0f);
+    const float* axes[3] = {x, y, z};
+    const VibBands vb = analyzeBands(axes, 256, 800);
+    const float expect = 100 * 9806.65f / 1000 / (2 * (float)M_PI * 50);
+    printf("  ISO 20816-3: 100 mg RMS at 50 Hz -> %.3f mm/s (exact %.3f), zone %c\n", vb.vel_mm_s, expect,
+           isoZone(vb.vel_mm_s, IsoGroup::RIGID));
+    assert(fabsf(vb.vel_mm_s - expect) / expect < 0.02f);
+    assert(fabsf(velocityMmS(100, 50) - expect) < 1e-3f);
+    assert(isoZone(vb.vel_mm_s, IsoGroup::RIGID) == 'C' && isoZone(vb.vel_mm_s, IsoGroup::FLEXIBLE) == 'B');
+    // two tones add in quadrature; a 5 Hz sway is outside the 10 Hz ISO band
+    float a[256] = {}, b[256] = {}, c[256] = {};
+    fillTone(a, 0, 100, 25.0f);
+    fillTone(b, 0, 100, 100.0f);
+    fillTone(c, 0, 300, 4.6875f);
+    const float* ab[3] = {a, b, x};
+    const float two = analyzeBands(ab, 256, 800).vel_mm_s;
+    const float ex2 = sqrtf(powf(velocityMmS(100, 25), 2) + powf(velocityMmS(100, 100), 2) + expect * expect);
+    assert(fabsf(two - ex2) / ex2 < 0.03f);
+    float zero[256] = {};
+    const float* slow[3] = {c, zero, zero};
+    assert(analyzeBands(slow, 256, 800).vel_mm_s < 0.1f * velocityMmS(300, 4.6875f));
+  }
+  ProfileRig rig("PUMP_BLOWER");
+  Pump off, idle, run;
+  idle.mode = 1;
+  run.mode = 2;
+  const FeatModel m = rig.calibrate(&off, &idle, &run);
+  Pump p;
+  Tools tl(rig.prof, m);
+  p.mode = 2;
+  ProfileRig::Out o = rig.run(p, m, 0, 60, tl.pr, tl.eng, tl.fm, tl.agg);
+  assert(!(o.flags & FLT_DRY_RUN_CAVITATION) && o.last == State::ACTIVE);
+  printf("  pump running: %.2f mm/s RMS, ISO zone %c\n", o.vel, isoZone((float)o.vel, IsoGroup::RIGID));
+  p.mode = 1;
+  o = rig.run(p, m, 60, 60, tl.pr, tl.eng, tl.fm, tl.agg);
+  assert(!(o.flags & FLT_DRY_RUN_CAVITATION));          // low current at idle is not cavitation
+  p.mode = 2;
+  o = rig.run(p, m, 120, 30, tl.pr, tl.eng, tl.fm, tl.agg);
+  p.mode = 3;
+  o = rig.run(p, m, 150, 4, tl.pr, tl.eng, tl.fm, tl.agg);
+  assert(!(o.flags & FLT_DRY_RUN_CAVITATION));          // needs 5 s
+  o = rig.run(p, m, 154, 26, tl.pr, tl.eng, tl.fm, tl.agg);
+  assert(o.flags & FLT_DRY_RUN_CAVITATION);
+  p.mode = 2;
+  o = rig.run(p, m, 180, 10, tl.pr, tl.eng, tl.fm, tl.agg);
+  assert(!(o.flags & FLT_DRY_RUN_CAVITATION));          // clears when the pump primes again
+  // FaultMatrix with the rule off (any other profile) never raises it
+  FaultMatrix plain;
+  Features f;
+  for (int k = 0; k < NFEAT; k++) f.v[k] = m.c[2].mean[k];
+  f.v[F_IRMS] *= 0.6f;
+  f.v[F_VHIGH] *= 2.0f;
+  for (int i = 0; i < 30; i++) assert(!(plain.update(1000, State::ACTIVE, false, 99, f, m) & FLT_DRY_RUN_CAVITATION));
+}
+
 #define RUN(f) do { f(); groups++; } while (0)
 
 int main() {
@@ -1068,5 +1501,10 @@ int main() {
   RUN(testCycleAfterInrush);
   RUN(testWearThroughTheMatrix);
   RUN(testStartupForensics);
+  RUN(testProfileTable);
+  RUN(testMolderHeaterTrap);
+  RUN(testPressStrokesFromImpacts);
+  RUN(testWelderArcOnPct);
+  RUN(testPumpIsoAndCavitation);
   printf("all core tests passed (%d groups)\n", groups);
 }

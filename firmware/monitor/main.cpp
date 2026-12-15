@@ -19,8 +19,9 @@ static Settings settings;
 
 // ---------- calibration (NVS namespace "cal") ----------
 struct Calibration {
-  uint32_t version = 4;  // 4: feature centroids (was thresholds)
+  uint32_t version = 5;  // 5: + machine profile and fusion weights; 4: feature centroids
   bool calibrated = false;
+  int8_t profile = 0;    // the profile this calibration was recorded with
   FeatModel model;
   float gravity[3] = {0, 0, 0};
   float baseline[BANDS] = {0, 0, 0, 0};
@@ -34,7 +35,7 @@ static void loadCal() {
   Calibration c;
   if (calPrefs.getBytesLength("cal") == sizeof(c)) {
     calPrefs.getBytes("cal", &c, sizeof(c));
-    if (c.version == 4) cal = c;
+    if (c.version == 5) cal = c;
   }
 }
 
@@ -42,7 +43,7 @@ static void loadCal() {
 static SemaphoreHandle_t lock;
 static RingBuffer<Record, OUTBOX_LEN> outbox;
 static Snapshot snap = {};
-static char pendingCmd[20] = "";
+static char pendingCmd[40] = "";  // "profile:MECHANICAL_PUNCH_PRESS" fits
 
 bool outboxFront(Record& out) {
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -75,7 +76,7 @@ void postCommand(const char* cmd) {
 }
 
 // ---------- sensing ----------
-constexpr int CT_SAMPLES = 800;  // 200 ms at 4 kHz: 10 cycles at 50 Hz, 12 at 60 Hz
+constexpr int CT_SAMPLES = 800;  // up to 200 ms at 4 kHz: 10 cycles at 50 Hz (impact profiles use 20 ms)
 static uint16_t ctBuf[CT_SAMPLES];
 static float ax[BAND_FFT_N], ay[BAND_FFT_N], az[BAND_FFT_N];  // 256 samples: 320 ms at 800 Hz
 static hal::AccelInfo accel;
@@ -85,10 +86,14 @@ struct Vibration {
   VibBands bands;      // low / mid / high with floor-shock gating, plus the anomaly bands
   ImpactResult knocks; // tool and fixture knocks in this window
   float gravity[3];
+  uint32_t t0_ms, end_ms;  // when the capture started and ended (strokes are timed from t0)
 };
+
+static ProfileRuntime prof;  // the machine profile: cycle mode, gates, arcs, strokes
 
 static Vibration captureVibration() {
   Vibration v = {};
+  v.t0_ms = millis();
   if (accel.sample_hz <= 0) {
     accel = hal::accelProbe();  // try again: cable may have been plugged in
     if (accel.sample_hz <= 0) return v;
@@ -107,8 +112,10 @@ static Vibration captureVibration() {
     for (int i = 0; i < BAND_FFT_N; i++) sum += axes[a][i];
     v.gravity[a] = sum / BAND_FFT_N;
   }
-  v.bands = analyzeBands(axes, BAND_FFT_N, accel.sample_hz);
-  v.knocks = detectImpacts(axes, BAND_FFT_N, accel.sample_hz, v.bands.shock);
+  v.bands = analyzeBands(axes, BAND_FFT_N, accel.sample_hz, prof.shockRatio());
+  if (prof.knockMinMg() > 0)  // 0: this profile does not use knocks (attendance by knocks off)
+    v.knocks = detectImpacts(axes, BAND_FFT_N, accel.sample_hz, v.bands.shock, prof.knockMinMg());
+  v.end_ms = millis();
   v.ok = !v.stuck;
   return v;
 }
@@ -125,8 +132,9 @@ static InrushFilter inrush(INRUSH_SETTLE_MS);
 static DetachDetector detach(MAX_TILT_DEG, MAX_TILT_DEG - 5);
 static AnomalyDetector anomaly(ANOMALY_RATIO, ANOMALY_WINDOWS);
 static CalSession calRun;
-static CycleCounter cycles;
 static StartupForensics startup;
+static float velSq = 0, arcAtReport = 0, heaterAtReport = 0;
+static int velN = 0;
 static uint32_t cyclesAtReport = 0;
 static float bandSum[3] = {0, 0, 0};
 static int bandN = 0;
@@ -142,13 +150,39 @@ static uint8_t calDone = 0;  // bit per finished step in this session
 static void configureEngine() {
   EngineConfig ec;
   ec.active_entry_ms = ACTIVE_ENTRY_MS;
-  ec.idle_grace_ms = settings.idleGraceS * 1000UL;
   ec.off_entry_ms = OFF_ENTRY_MS;
-  ec.inrush_mask_ms = INRUSH_SETTLE_MS;
+  ec = prof.engineConfig(ec);  // grace and inrush mask from the profile
+  if (!prof.eventDriven()) ec.idle_grace_ms = settings.idleGraceS * 1000UL;  // "grace" can still tune it
   engine.configure(ec);
   AttendConfig ac;
   ac.abandon_ms = ABANDON_MS;
-  attendance.configure(ac);
+  attendance.configure(prof.attendConfig(ac));
+  faults.configure(prof.faultConfig(FaultConfig()), WearConfig());
+}
+
+// Loads the profile from settings: runtime, accelerometer range, engine. A
+// calibration recorded with another profile no longer applies.
+static void applyProfile() {
+  const int i = findProfile(settings.profile.c_str());
+  prof.begin(i < 0 ? 0 : i);
+  if (prof.profile().cycle_mode == CycleMode::ACTIVITY) {  // GENERIC keeps the 2.2 settings
+    CycleConfig cc;
+    cc.min_cycle_ms = settings.cycMinMs;
+    cc.debounce_ms = settings.cycDebounceMs;
+    cc.min_span = settings.cycMinSpan;
+    prof.setLegacySource(settings.cycSource);
+    prof.overrideCycles(cc);
+  }
+  hal::accelSetRange(prof.profile().accel_range_g);
+  if (cal.calibrated && cal.profile != prof.index()) {
+    cal.calibrated = false;
+    cal.model.valid = false;
+    strlcpy(calMessage, "machine type changed: run the 3 calibration steps", sizeof(calMessage));
+  }
+  if (cal.calibrated) prof.setModel(cal.model);
+  cyclesAtReport = 0;
+  arcAtReport = heaterAtReport = 0;
+  configureEngine();
 }
 
 static void setCalMessage(const char* m) {
@@ -157,10 +191,10 @@ static void setCalMessage(const char* m) {
 }
 
 static void startCalStep(CalStep step) {
-  calRun.start(step, millis(), CAL_STEP_MS);
+  const uint32_t ms = prof.profile().cal_step_s * 1000UL;  // long machine cycles need longer steps
+  calRun.start(step, millis(), ms);
   char m[96];
-  snprintf(m, sizeof(m), "recording %s for %lu s", calStepName(step),
-           (unsigned long)(CAL_STEP_MS / 1000));
+  snprintf(m, sizeof(m), "recording %s for %lu s", calStepName(step), (unsigned long)(ms / 1000));
   setCalMessage(m);
 }
 
@@ -189,10 +223,15 @@ static void finishCalStep() {
   snprintf(m, sizeof(m), "%s done: %.2f A, %.0f mg work vibration", calStepName(step), st.amps, st.mg);
   setCalMessage(m);
   if (calDone == 7) {
-    const ModelResult r = buildModel(cal.off, cal.idle, cal.active);
+    const ModelResult r = buildModel(cal.off, cal.idle, cal.active, prof.profile().w, prof.relaxedModel());
     if (r.ok) {
       cal.model = r.model;
       cal.calibrated = true;
+      cal.profile = (int8_t)prof.index();
+      prof.setModel(cal.model);
+      prof.resetCounters();
+      cyclesAtReport = 0;
+      arcAtReport = heaterAtReport = 0;
       saveCal();
       detach.reset();
       anomaly.reset();
@@ -227,6 +266,14 @@ static void runCommand(const String& c) {
     detach.reset();
     anomaly.reset();
     setCalMessage("cleared: not calibrated");
+  } else if (c.startsWith("profile:")) {  // from the server's setup wizard
+    const String err = applySetting(settings, "profile", c.substring(8));
+    if (err.length()) { setCalMessage(err.c_str()); return; }
+    saveSettings(settings);
+    applyProfile();
+    char m[96];
+    snprintf(m, sizeof(m), "profile %s set: run the 3 calibration steps", settings.profile.c_str());
+    setCalMessage(m);
   }
 }
 
@@ -278,9 +325,20 @@ static void handleSerial() {
     if (err.length()) Serial.println(err);
     else {
       saveSettings(settings);
+      if (arg.substring(0, s2) == "profile") {
+        applyProfile();
+        const MachineProfile& p = prof.profile();
+        Serial.printf("Profile %s: %s\nCT: %s\nAccelerometer (%u g range): %s\nBurden: %u ohm recommended "
+                      "(set burden <ohm> to the one fitted). Now run: cal off, cal idle, cal active.\n",
+                      p.id, p.name, p.ct_guide, p.accel_range_g, p.mounting_guide, p.recommended_rb_ohms);
+      }
       Serial.println("Saved. CT and supply values apply now; network, signing and cycle values after 'reset'.");
     }
   } else if (cmd == "show") Serial.println(settingsSummary(settings));
+  else if (cmd == "profiles") {
+    for (int i = 0; i < PROFILE_COUNT; i++)
+      Serial.printf("  %-24s %s%s\n", profileAt(i).id, profileAt(i).name, i == prof.index() ? "  <- current" : "");
+  }
   else if (cmd == "setup") {
     Serial.println("Restarting into setup mode.");
     Preferences p;
@@ -292,10 +350,10 @@ static void handleSerial() {
   } else if (cmd == "reset") ESP.restart();
   else if (line.length()) {
     Serial.println("Commands: diag | i2c | cal off|idle|active|abort|clear | wifi [reset] |\n"
-                   "          show | set <key> <value> | setup | reset\n"
+                   "          show | profiles | set <key> <value> | setup | reset\n"
                    "Settings: ct current|voltage, turns, burden, apv, noise, phases, volts,\n"
                    "          pfidle, pfactive, device, server (url or auto), apikey, admin, ssid, pass,\n"
-                   "          sign on|off, cycsrc current|vibration, cycmin ms, cycdeb ms, cycspan");
+                   "          sign on|off, profile <id>, grace s; GENERIC only: cycsrc, cycmin, cycdeb, cycspan");
   }
 }
 
@@ -338,12 +396,8 @@ void setup() {
   calPrefs.begin("cal", false);
   loadCal();
   if (cal.calibrated) strlcpy(calMessage, "calibrated", sizeof(calMessage));
-  CycleConfig cc;
-  cc.min_cycle_ms = settings.cycMinMs;
-  cc.debounce_ms = settings.cycDebounceMs;
-  cc.min_span = settings.cycMinSpan;
-  cycles.configure(cc);
   accel = hal::accelProbe();
+  applyProfile();
   Serial.println(settingsSummary(settings));
   Serial.printf("Accelerometer: %s at 0x%02X, %.0f Hz\n", hal::accelName(accel.type), accel.addr,
                 accel.sample_hz);
@@ -363,7 +417,7 @@ void loop() {
   const uint32_t now0 = millis();
   handleButton(now0);
   {
-    char cmd[20];
+    char cmd[40];
     xSemaphoreTake(lock, portMAX_DELAY);
     strlcpy(cmd, pendingCmd, sizeof(cmd));
     pendingCmd[0] = 0;
@@ -371,15 +425,25 @@ void loop() {
     if (cmd[0]) runCommand(cmd);
   }
 
-  // Current: 200 ms window, own mean removed
-  hal::sampleCt(ctBuf, CT_SAMPLES, 250);
+  // Current: 200 ms window (20 ms for impact profiles), own mean removed
+  const int ctN = (int)prof.ctWindowMs() * 4;
+  hal::sampleCt(ctBuf, ctN, 250);
   const CtWindow ct =
-      ctWindow(ctBuf, CT_SAMPLES, settings.ampsPerVolt(), settings.noiseAmps, ADC_LO_MV, ADC_HI_MV);
+      ctWindow(ctBuf, ctN, settings.ampsPerVolt(), settings.noiseAmps, ADC_LO_MV, ADC_HI_MV);
+  const uint32_t ctEnd = millis();
   const bool ctOk = fabsf(ct.mean_mv - BIAS_NOMINAL_MV) < 300;
   const bool settling = inrush.update(millis(), ct.amps, 0.8f);  // calibration and legacy path
 
   hal::watchdogFeed();
-  const Vibration vib = captureVibration();  // 256 samples, about 320 ms
+  // 256 samples, about 320 ms. CT-only profiles (welder) skip it: back-to-back current
+  // windows give 200 ms arc timing, and the accelerometer, if fitted, is ignored.
+  Vibration vib = {};
+  if (prof.ctOnly()) {
+    vib.ok = true;
+    memcpy(vib.gravity, cal.gravity, sizeof(vib.gravity));
+  } else {
+    vib = captureVibration();
+  }
   const uint32_t now = millis();
   const float dt = (now - lastMs) / 1000.0f;
   lastMs = now;
@@ -388,7 +452,16 @@ void loop() {
   const bool useEngine = cal.calibrated && cal.model.valid;
 
   bool detached = false;
-  if (cal.calibrated && vib.ok) detached = detach.update(vib.gravity, cal.gravity);
+  if (cal.calibrated && vib.ok && !prof.ctOnly()) detached = detach.update(vib.gravity, cal.gravity);
+  {
+    const bool enabled = useEngine && !detached && sensorsOk && engine.powered() && !engine.masked();
+    if (useEngine) prof.onCt(ctEnd, ct.amps, dt, ct.amps >= cal.model.on_amps, enabled);
+    if (useEngine && !prof.ctOnly() && vib.ok) {
+      const float* axes[3] = {ax, ay, az};
+      prof.onCapture(vib.t0_ms, vib.end_ms, axes, BAND_FFT_N, accel.sample_hz, vib.bands, enabled);
+      if (engine.powered()) { velSq += vib.bands.vel_mm_s * vib.bands.vel_mm_s; velN++; }
+    }
+  }
   if (vib.ok) attendance.addImpacts(now, vib.knocks.count);
 
   auto credit = [&](const Credit& c) {
@@ -413,7 +486,6 @@ void loop() {
     ctMismatch.reset();
     ctFault = false;
     (detached ? acc.detached_s : acc.fault_s) += dt;
-    cycles.update(now, 0, false);
     legacy.reset();
   } else if (!useEngine) {
     // Not calibrated yet: the simple rule, so the unit is usable on day one.
@@ -440,7 +512,8 @@ void loop() {
       const Classification c0 = classify(f, cal.model);
       const float watts = estimateWatts(f.v[F_IRMS], settings.volts, settings.phases,
                                         c0.state == State::ACTIVE ? settings.pfActive : settings.pfIdle);
-      Credit cr = engine.update(now, tdt, f, cal.model, watts);
+      const int force = prof.gate(now, c0, engine.powered() || f.v[F_IRMS] >= cal.model.on_amps);
+      Credit cr = engine.update(now, tdt, f, cal.model, watts, force);
       const float work = sqrtf(f.v[F_VMID] * f.v[F_VMID] + f.v[F_VHIGH] * f.v[F_VHIGH]);
       ctFault = ctMismatch.update(now, engine.powered(), work, cal.model);
       if (ctFault) {  // working vibration for a minute with no current: sensor fault, not "off"
@@ -455,9 +528,8 @@ void loop() {
       }
       flagsSeen |= faults.update((uint32_t)(tdt * 1000), engine.state(), engine.masked(),
                                  100.0f * engine.activeScore(), f, cal.model);
-      const float env = settings.cycSource == 0 ? engine.activeScore()
-                        : settings.cycSource == 1 ? f.v[F_IRMS] : work;
-      cycles.update(now, env, engine.powered() && !engine.masked());
+      flagsSeen |= prof.flags();
+      prof.onTick(now, tdt, engine.state(), engine.masked(), engine.activeScore(), watts);
       const AttendResult ar = attendance.update(
           now, engine.state(), engine.raw() == State::IDLE && engine.confidence() >= 60);
       lastAttend = (uint8_t)ar.kind;
@@ -519,12 +591,12 @@ void loop() {
   snap.attend = lastAttend;
   snap.masked = useEngine && engine.masked();
   snap.low_conf_s = engine.lowConfidenceS();
-  snap.cycle_count = cycles.count();
+  snap.cycle_count = prof.count();
   snap.inrush_peak_a = startup.lastPeakA();
   snap.ramp_ms = startup.lastRampMs();
   snap.starts = startup.starts();
   snap.ramp_timeout = startup.lastTimedOut();
-  snap.last_cycle_ms = cycles.lastCycleMs();
+  snap.last_cycle_ms = prof.lastCycleMs();
   snap.peak_hz = vib.bands.fine.peak_hz;
   memcpy(snap.gravity, vib.gravity, sizeof(snap.gravity));
   snap.gravity_mg = norm3(vib.gravity);
@@ -564,13 +636,22 @@ void loop() {
     acc.vib_low = bandN ? bandSum[0] / bandN : 0;
     acc.vib_mid = bandN ? bandSum[1] / bandN : 0;
     acc.vib_high = bandN ? bandSum[2] / bandN : 0;
-    acc.cycles = cycles.count() - cyclesAtReport;
-    acc.last_cycle_ms = cycles.lastCycleMs();
+    acc.cycles = prof.count() - cyclesAtReport;  // cycles, strokes, beads or loom stops
+    acc.last_cycle_ms = prof.lastCycleMs();
+    acc.arc_s = prof.arcS() - arcAtReport;
+    acc.heater_wh = (prof.heaterWs() - heaterAtReport) / 3600.0f;
+    arcAtReport = prof.arcS();
+    heaterAtReport = prof.heaterWs();
+    acc.vel_mm_s = velN ? sqrtf(velSq / velN) : 0;
+    acc.iso_zone = velN ? isoZone(acc.vel_mm_s, prof.profile().iso_group) : '-';
+    acc.profile = (int8_t)prof.index();
+    velSq = 0;
+    velN = 0;
     acc.inrush_peak_a = startup.lastPeakA();
     acc.ramp_ms = startup.lastRampMs();
     acc.starts = startup.starts();
     acc.ramp_timeout = startup.lastTimedOut();
-    cyclesAtReport = cycles.count();
+    cyclesAtReport = prof.count();
     bandSum[0] = bandSum[1] = bandSum[2] = 0;
     bandN = 0;
     acc.peak_hz = vib.bands.fine.peak_hz;

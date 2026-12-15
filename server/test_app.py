@@ -343,10 +343,10 @@ class PhysicsTests(unittest.TestCase):
                          "f2b70053d009f2498bf38bdc066a845b839d88c33b483cd044fcb1c1dacd9327")
 
     def test_new_fields_are_validated(self):
-        r = app.validate(rec(1, flags=15, conf=250, idle_sub="IDLE_SETUP", cycle_count=3,
+        r = app.validate(rec(1, flags=63, conf=250, idle_sub="IDLE_SETUP", cycle_count=3,
                              last_cycle_ms=12000, vib_low_hz=4, vib_mid_hz=90, vib_high_hz=17,
                              heap_free=180000, uptime_s=99, reset_reason="TASK_WDT"))
-        self.assertEqual((r["flags"], r["conf"], r["idle_sub"]), (7, 100, "IDLE_SETUP"))
+        self.assertEqual((r["flags"], r["conf"], r["idle_sub"]), (31, 100, "IDLE_SETUP"))
         for bad in ({"idle_sub": "NAPPING"}, {"flags": -1}, {"cycle_count": "many"},
                     {"reset_reason": 5}):
             with self.assertRaises(ValueError, msg=bad):

@@ -10,6 +10,8 @@
 
 #include <algorithm>
 
+#include "machine_profiles.h"
+
 namespace mon {
 
 constexpr int FFT_N = 1024;  // must be a power of two
@@ -591,7 +593,15 @@ struct VibBands {
   float gated_mg;  // work_mg, or 0 while floor shock dominates. Feed this to StateDetector.
   bool shock;
   Spectrum fine;   // the same capture in the four anomaly bands (10-750 Hz) plus peak_hz
+  float vel_mm_s;  // ISO 20816-3 RMS velocity from the bins at or above 10 Hz (mm/s)
 };
+
+// RMS velocity contributed by an acceleration of a_mg RMS at f_hz:
+// V = (A_g * 9806.65 mm/s^2) / (2 pi f). 1 mg = 9.80665 mm/s^2.
+inline float velocityMmS(float a_mg, float f_hz) {
+  return f_hz > 0 ? a_mg * 9.80665f / (6.2831853f * f_hz) : 0.0f;
+}
+constexpr float ISO_MIN_HZ = 10.0f;  // ISO 20816-3 band is 10-1000 Hz; we see up to fs/2
 
 // axes[0..2] each hold n samples in mg, n a positive multiple of BAND_FFT_N.
 // Frequencies above sample_hz / 2 do not exist, so those bands stay empty.
@@ -647,6 +657,14 @@ inline VibBands analyzeBands(const float* const axes[3], int n, float sample_hz,
   out.work_mg = sqrtf(mid + high);
   out.shock = out.low_mg > SHOCK_MIN_MG && out.low_mg > shock_ratio * out.work_mg;
   out.gated_mg = out.shock ? 0.0f : out.work_mg;
+  float v2 = 0;
+  for (int i = 1; i < BAND_FFT_N / 2; i++) {
+    const float f = i * bin_hz;
+    if (f < ISO_MIN_HZ) continue;
+    const float k = 9.80665f / (6.2831853f * f);  // mg RMS -> mm/s RMS at this bin
+    v2 += power[i] * k * k;
+  }
+  out.vel_mm_s = sqrtf(v2);
   return out;
 }
 
@@ -866,17 +884,20 @@ inline float featSigma(const Centroid& c, int k) {
 
 // Weighted squared distance in units of sigma. About 3 for a typical member of
 // the class (a chi-square with 3 degrees of freedom).
-inline float classDistance(const Features& f, const Centroid& c) {
+// w: per-feature weights (a machine profile's fusion weights); FEAT_W by default.
+inline float classDistance(const Features& f, const Centroid& c, const float* w = FEAT_W) {
   float d = 0;
   for (int k = 0; k < NFEAT; k++) {
+    if (w[k] <= 0) continue;  // a feature this profile does not use (welder: no vibration)
     const float z = (f.v[k] - c.mean[k]) / featSigma(c, k);
-    d += FEAT_W[k] * z * z;
+    d += w[k] * z * z;
   }
   return d;
 }
 
 struct FeatModel {
   bool valid = false;
+  float w[NFEAT] = {0.8f, 0.8f, 0.2f, 0.1f, 0.5f, 0.6f};  // fusion weights (FEAT_W unless a profile says)
   Centroid c[3];                // OFF, IDLE, ACTIVE (same order as State)
   float on_amps = 0, off_amps = 0;  // powered-on detector, with hysteresis
   float idle_amps = 0, active_amps = 0;
@@ -896,8 +917,13 @@ inline Features asFeatures(const Centroid& c) {
 
 // Needs the three recorded conditions. Refuses to guess when the evidence is
 // poor, with a message that says what to check.
+// w: fusion weights of the machine profile (nullptr = FEAT_W). relaxed: skip the
+// idle-vs-working separation check, for profiles whose working state is decided by
+// impacts rather than by the averages (a mechanical press: the flywheel draws the
+// same current with or without strokes).
 inline ModelResult buildModel(const FeatureStats& off, const FeatureStats& idle,
-                              const FeatureStats& active) {
+                              const FeatureStats& active, const float* w = nullptr,
+                              bool relaxed = false) {
   ModelResult r = {false, FeatModel(), "ok"};
   if (off.n < CAL_MIN_SAMPLES || idle.n < CAL_MIN_SAMPLES || active.n < CAL_MIN_SAMPLES) {
     r.message = "too few good readings in a step: check sensors and repeat it";
@@ -910,6 +936,7 @@ inline ModelResult buildModel(const FeatureStats& off, const FeatureStats& idle,
     return r;
   }
   FeatModel& m = r.model;
+  if (w) for (int k = 0; k < NFEAT; k++) m.w[k] = w[k];
   m.c[0] = centroidOf(off);
   m.c[1] = centroidOf(idle);
   m.c[2] = centroidOf(active);
@@ -918,9 +945,9 @@ inline ModelResult buildModel(const FeatureStats& off, const FeatureStats& idle,
   m.on_amps = off.mean[F_IRMS] + 0.4f * gap;
   m.off_amps = off.mean[F_IRMS] + 0.25f * gap;
   // Idle and working must be far apart seen from either side.
-  const float d1 = classDistance(asFeatures(m.c[2]), m.c[1]);
-  const float d2 = classDistance(asFeatures(m.c[1]), m.c[2]);
-  if (d1 < 12.0f || d2 < 12.0f) {
+  const float d1 = classDistance(asFeatures(m.c[2]), m.c[1], m.w);
+  const float d2 = classDistance(asFeatures(m.c[1]), m.c[2], m.w);
+  if (!relaxed && (d1 < 12.0f || d2 < 12.0f)) {
     r.message = "idle and working look the same on both sensors: move the "
                 "accelerometer closer to the tool or spindle bearing";
     return r;
@@ -944,7 +971,7 @@ inline Classification classify(const Features& f, const FeatModel& m) {
   float d[3], dmin = 1e30f;
   int best = 0;
   for (int i = 0; i < 3; i++) {
-    d[i] = classDistance(f, m.c[i]);
+    d[i] = classDistance(f, m.c[i], m.w);
     if (d[i] < dmin) { dmin = d[i]; best = i; }
   }
   float sum = 0;
@@ -986,8 +1013,10 @@ class StateEngine {
   void configure(const EngineConfig& c) { c_ = c; }
 
   // One call per Features (about once a second). dt_s since the previous call;
-  // watts = estimated power for this window.
-  Credit update(uint32_t now_ms, float dt_s, const Features& f, const FeatModel& m, float watts) {
+  // watts = estimated power for this window. force: a machine-profile rule that
+  // overrides this second's verdict while powered (IDLE or ACTIVE as an int), or -1.
+  Credit update(uint32_t now_ms, float dt_s, const Features& f, const FeatModel& m, float watts,
+                int force = -1) {
     Credit cr;
     cls_ = classify(f, m);
     raw_ = cls_.state;
@@ -1011,6 +1040,9 @@ class StateEngine {
     if (masked_) {
       raw_ = State::IDLE;  // spinning up
       if (f.v[F_IRMS] > inrush_peak_) inrush_peak_ = f.v[F_IRMS];
+    } else if (on && force >= (int)State::IDLE) {
+      raw_ = (State)force;  // the profile knows better (impacts, heater trap)
+      low_conf_s_ = 0;
     } else if (on && cls_.confidence < c_.min_confidence) {
       raw_ = state_;  // not sure: no vote
       low_conf_s_ += dt_s;
@@ -1106,7 +1138,7 @@ constexpr float IMPACT_MAX_WIDTH_S = 0.030f;  // time above 30% of the peak
 struct ImpactResult { int count; float peak_mg; };
 
 inline ImpactResult detectImpacts(const float* const axes[3], int n, float sample_hz,
-                                  bool floor_shock) {
+                                  bool floor_shock, float min_mg = IMPACT_MIN_MG) {
   ImpactResult r = {0, 0};
   if (n < 64 || n > BAND_FFT_N * 4 || sample_hz <= 0 || floor_shock) return r;
   static float v[BAND_FFT_N * 4], tmp[BAND_FFT_N * 4];  // not reentrant: one caller
@@ -1121,7 +1153,7 @@ inline ImpactResult detectImpacts(const float* const axes[3], int n, float sampl
   }
   std::nth_element(tmp, tmp + m / 2, tmp + m);
   const float quiet = tmp[m / 2];
-  const float thr = fmaxf(IMPACT_MIN_MG, IMPACT_NOISE_RATIO * quiet);
+  const float thr = fmaxf(min_mg, IMPACT_NOISE_RATIO * quiet);
   const int gap = (int)(0.04f * sample_hz) + 1;  // a ring this long without a sample is over
   const int max_width = (int)(IMPACT_MAX_WIDTH_S * sample_hz) + 1;
   int i = 0;
@@ -1274,6 +1306,8 @@ enum FaultFlag : uint8_t {
   FLT_MOTOR_STALL_JAM = 1,      // current spike with no vibration: rotor locked
   FLT_GHOST_ACTIVE_DRY_RUN = 2, // working-level current without working vibration: air cutting
   FLT_TOOL_BEARING_WEAR = 4,    // current and high-frequency vibration creeping up
+  FLT_DRY_RUN_CAVITATION = 8,   // pump: current down >25%, high-band vibration up >40%
+  FLT_DOUBLE_HIT = 16,          // press: a second impact inside one stroke (clutch / brake)
 };
 
 inline const char* faultName(uint8_t bit) {
@@ -1281,6 +1315,8 @@ inline const char* faultName(uint8_t bit) {
     case FLT_MOTOR_STALL_JAM: return "MOTOR_STALL_JAM";
     case FLT_GHOST_ACTIVE_DRY_RUN: return "GHOST_ACTIVE_DRY_RUN";
     case FLT_TOOL_BEARING_WEAR: return "TOOL_BEARING_WEAR";
+    case FLT_DRY_RUN_CAVITATION: return "DRY_RUN_CAVITATION";
+    case FLT_DOUBLE_HIT: return "DOUBLE_HIT";
     default: return "";
   }
 }
@@ -1294,6 +1330,11 @@ struct FaultConfig {
   float dry_min_high_gap = 10.0f;  // mg between idle and working vib_high needed to judge
   uint32_t dry_ms = 10000;
   uint32_t clear_ms = 3000;
+  bool air_cut = true;             // GHOST_ACTIVE_DRY_RUN enabled (profile rule air_cut_detector)
+  bool cavitation = false;         // DRY_RUN_CAVITATION enabled (profile rule dry_run_cavitation)
+  float cav_amps_drop = 0.25f;     // current this far below the calibrated working mean
+  float cav_high_rise = 0.40f;     // and vib_high this far above the working mean
+  uint32_t cav_ms = 5000;
 };
 
 class FaultMatrix {
@@ -1326,16 +1367,23 @@ class FaultMatrix {
     const bool dry = live && !stall_ && hi_gap >= c_.dry_min_high_gap && m.active_amps > m.idle_amps &&
                      f.v[F_IRMS] >= amps_gate && f.v[F_IRMS] <= c_.stall_ratio * top &&
                      f.v[F_VHIGH] <= idle.mean[F_VHIGH] + c_.dry_vib_frac * hi_gap;
-    step(dry_, dry_on_ms_, dry_off_ms_, dry, dt_ms, c_.dry_ms);
+    step(dry_, dry_on_ms_, dry_off_ms_, dry && c_.air_cut, dt_ms, c_.dry_ms);
+
+    // Pump starved of liquid: the impeller unloads (current falls) while vapour bubbles
+    // collapse on it (broadband high-frequency vibration rises).
+    const bool cav = live && c_.cavitation && m.active_amps > 0 && act.mean[F_VHIGH] > 0 &&
+                     f.v[F_IRMS] < (1.0f - c_.cav_amps_drop) * m.active_amps &&
+                     f.v[F_VHIGH] > (1.0f + c_.cav_high_rise) * act.mean[F_VHIGH];
+    step(cav_, cav_on_ms_, cav_off_ms_, cav, dt_ms, c_.cav_ms);
 
     const bool wear = wear_.update(dt_ms / 1000.0f, state == State::ACTIVE && !masked && active_pct >= 90.0f,
                                    f.v[F_IRMS], f.v[F_VHIGH]);
-    return (stall_ ? FLT_MOTOR_STALL_JAM : 0) | (dry_ ? FLT_GHOST_ACTIVE_DRY_RUN : 0) |
-           (wear ? FLT_TOOL_BEARING_WEAR : 0);
+    (void)wear;
+    return flags();
   }
   uint8_t flags() const {
     return (stall_ ? FLT_MOTOR_STALL_JAM : 0) | (dry_ ? FLT_GHOST_ACTIVE_DRY_RUN : 0) |
-           (wear_.flag() ? FLT_TOOL_BEARING_WEAR : 0);
+           (wear_.flag() ? FLT_TOOL_BEARING_WEAR : 0) | (cav_ ? FLT_DRY_RUN_CAVITATION : 0);
   }
   const WearTracker& wear() const { return wear_; }
   void reset() { *this = FaultMatrix(c_); }
@@ -1348,8 +1396,9 @@ class FaultMatrix {
   }
   FaultConfig c_;
   WearTracker wear_;
-  bool stall_ = false, dry_ = false;
+  bool stall_ = false, dry_ = false, cav_ = false;
   uint32_t stall_on_ms_ = 0, stall_off_ms_ = 0, dry_on_ms_ = 0, dry_off_ms_ = 0;
+  uint32_t cav_on_ms_ = 0, cav_off_ms_ = 0;
 };
 
 
@@ -1453,6 +1502,345 @@ class StartupForensics {
   int calm_ = 0;
   uint32_t t0_ = 0, calm_start_ = 0, last_ramp_ms_ = 0, starts_ = 0;
   float peak_ = 0, last_peak_ = 0;
+};
+
+// ---------- machine profiles: strokes, arcs, heater trap and the profile runtime ----------
+
+// Press strokes from accelerometer impacts. A stroke is a peak of the dynamic
+// acceleration magnitude (gravity removed per capture) above thr_mg, at least
+// refractory_ms after the previous one; the signal must fall below half the
+// threshold before another peak can count.
+//
+// The firmware does not watch the accelerometer all the time (about 62% of each
+// round; the rest is the current window), so some strokes land in a blind gap.
+// A running press is regular: when the interval between two seen strokes is k
+// times the stroke period (within 20%), the k-1 strokes in between are counted
+// too. Irregular single strokes (a foot pedal) that fall in a gap are missed.
+class StrokeCounter {
+ public:
+  void configure(float thr_mg, uint32_t refractory_ms) { thr_ = thr_mg; refr_ = refractory_ms; }
+
+  // One accelerometer capture of n samples per axis (mg), starting at t0_ms.
+  // Returns the strokes added (seen plus filled).
+  int feed(const float* const axes[3], int n, float sample_hz, uint32_t t0_ms) {
+    if (n <= 0 || sample_hz <= 0) return 0;
+    float mean[3] = {0, 0, 0};
+    for (int a = 0; a < 3; a++) {
+      for (int i = 0; i < n; i++) mean[a] += axes[a][i];
+      mean[a] /= n;
+    }
+    const uint32_t before = count_;
+    armed_ = true;  // a new capture: the gap ended any ring-down we were inside
+    for (int i = 0; i < n; i++) {
+      float s2 = 0;
+      for (int a = 0; a < 3; a++) { const float d = axes[a][i] - mean[a]; s2 += d * d; }
+      const float mag = sqrtf(s2);
+      const uint32_t t = t0_ms + (uint32_t)(i * 1000.0f / sample_hz);
+      if (armed_ && mag >= thr_) {
+        armed_ = false;
+        if (seen_ && t - last_ms_ < refr_) {
+          if (t - last_ms_ >= 40) double_now_ = true;  // a second impact inside one stroke
+        } else {
+          onStroke(t);
+        }
+      } else if (!armed_ && mag < 0.5f * thr_) {
+        armed_ = true;
+      }
+    }
+    return (int)(count_ - before);
+  }
+
+  uint32_t count() const { return count_; }
+  uint32_t seen() const { return seen_n_; }
+  uint32_t filled() const { return count_ - seen_n_; }
+  uint32_t periodMs() const { return period_ms_; }
+  uint32_t lastStrokeMs() const { return last_ms_; }
+  bool any() const { return seen_; }
+  // Double hits in at least 2 of the last 20 strokes.
+  bool doubleHit() const {
+    int n = 0;
+    for (int i = 0; i < 20; i++) n += dh_[i];
+    return n >= 2;
+  }
+  void reset() { *this = StrokeCounter(thr_, refr_); }
+  StrokeCounter(float thr_mg = 1500.0f, uint32_t refractory_ms = 250) : thr_(thr_mg), refr_(refractory_ms) {}
+
+ private:
+  static constexpr int HIST = 8;
+  static constexpr int MAX_FILL = 6;
+
+  uint32_t estimate() const {
+    if (nint_ < 2) return 0;
+    uint32_t lo = 0xFFFFFFFFu;
+    for (int i = 0; i < nint_; i++) lo = std::min(lo, iv_[i]);
+    uint32_t v[HIST];
+    int m = 0;
+    for (int i = 0; i < nint_; i++) if (iv_[i] <= lo + lo * 3 / 10) v[m++] = iv_[i];
+    std::sort(v, v + m);
+    return v[m / 2];
+  }
+  static int multiple(uint32_t interval, uint32_t period) {
+    if (period == 0) return 1;
+    const int k = (int)((interval + period / 2) / period);
+    if (k < 2 || k > MAX_FILL) return 1;
+    const int32_t err = (int32_t)interval - (int32_t)(k * period);
+    return (err < 0 ? -err : err) <= (int32_t)(period / 5) ? k : 1;
+  }
+  void onStroke(uint32_t t) {
+    dh_[dh_pos_] = double_now_;
+    dh_pos_ = (dh_pos_ + 1) % 20;
+    double_now_ = false;
+    seen_n_++;
+    if (!seen_) { seen_ = true; last_ms_ = t; count_ = 1; return; }
+    const uint32_t iv = t - last_ms_;
+    last_ms_ = t;
+    const uint32_t p = period_ms_ ? period_ms_ : estimate();
+    if (p && iv > p * (MAX_FILL + 1)) {  // the press stopped and started again
+      count_ += 1;
+      return;
+    }
+    if (nint_ < HIST) iv_[nint_++] = iv;
+    else { memmove(iv_, iv_ + 1, sizeof(uint32_t) * (HIST - 1)); iv_[HIST - 1] = iv; }
+    raw_.push(iv);
+    if (nint_ == 4 && !period_ms_) {
+      // Enough intervals to know the period: recount the first ones with it.
+      period_ms_ = estimate();
+      count_ = 1;
+      for (int i = 0; i < raw_.n; i++) count_ += multiple(raw_.v[i], period_ms_);
+      return;
+    }
+    if (period_ms_) period_ms_ = estimate();
+    count_ += multiple(iv, period_ms_);
+  }
+  struct Early { uint32_t v[4]; int n = 0; void push(uint32_t x) { if (n < 4) v[n++] = x; } };
+  float thr_;
+  uint32_t refr_;
+  bool armed_ = true, seen_ = false, double_now_ = false;
+  bool dh_[20] = {};
+  int dh_pos_ = 0;
+  uint32_t last_ms_ = 0, count_ = 0, seen_n_ = 0, period_ms_ = 0;
+  uint32_t iv_[HIST] = {};
+  int nint_ = 0;
+  Early raw_;
+};
+
+// Welding arc from the welder's mains current (CT-only). A window's RMS squared is
+// the time-average of the current squared, so a window that is a share q arc reads
+// idle^2 + q (arc^2 - idle^2): arc_s adds q x dt, which keeps bead edges exact to a
+// few ms instead of a whole window. The arc level is learned from whole-arc windows
+// (welding settings change it). A bead is an arc lasting at least min_bead_ms, with
+// flickers shorter than merge_ms joined into one.
+class ArcTracker {
+ public:
+  void configure(float on_amps, float off_amps, uint32_t min_bead_ms, uint32_t merge_ms = 300,
+                 float idle_amps = 0, float arc_amps = 0) {
+    on_ = on_amps; off_ = off_amps; min_bead_ = min_bead_ms; merge_ = merge_ms;
+    idle_ = idle_amps;
+    level0_ = arc_amps;
+    level_ = arc_amps > on_amps ? arc_amps : on_amps * 2;
+  }
+  void update(uint32_t now_ms, float amps, float dt_s, bool powered) {
+    if (powered) powered_s_ += dt_s;
+    const bool arc = arc_ ? amps >= off_ : amps >= on_;
+    if (arc && arc_) level_ += 0.1f * (amps - level_);  // inside an arc: a whole-arc window
+    if (powered && level_ > idle_) {
+      float q = (amps * amps - idle_ * idle_) / (level_ * level_ - idle_ * idle_);
+      q = q < 0.03f ? 0.0f : q > 1.0f ? 1.0f : q;
+      arc_s_ += q * dt_s;
+    }
+    if (arc) {
+      if (!in_bead_) { in_bead_ = true; bead_start_ = now_ms - (uint32_t)(dt_s * 1000); }
+      last_arc_ = now_ms;
+    } else if (in_bead_ && now_ms - last_arc_ >= merge_) {
+      if (last_arc_ - bead_start_ >= min_bead_) beads_++;
+      in_bead_ = false;
+    }
+    arc_ = arc;
+  }
+  float arcS() const { return arc_s_; }
+  float poweredS() const { return powered_s_; }
+  float arcOnPct() const { return powered_s_ > 0 ? 100.0f * arc_s_ / powered_s_ : 0.0f; }
+  uint32_t beads() const { return beads_; }
+  bool arcing() const { return arc_; }
+  void reset() { ArcTracker a; a.configure(on_, off_, min_bead_, merge_, idle_, level0_); *this = a; }
+  float arcLevel() const { return level_; }
+  ArcTracker() {}
+
+ private:
+  float on_ = 1e9f, off_ = 1e9f, idle_ = 0, level_ = 2e9f, level0_ = 0;
+  uint32_t min_bead_ = 1000, merge_ = 300;
+  bool arc_ = false, in_bead_ = false;
+  uint32_t bead_start_ = 0, last_arc_ = 0, beads_ = 0;
+  float arc_s_ = 0, powered_s_ = 0;
+};
+
+inline float workOf(const Centroid& c) {
+  return sqrtf(c.mean[F_VMID] * c.mean[F_VMID] + c.mean[F_VHIGH] * c.mean[F_VHIGH]);
+}
+
+// Everything a machine profile changes, in one place. Pure logic: the firmware
+// and the simulator feed it the same windows and captures.
+class ProfileRuntime {
+ public:
+  void begin(int profile_index) {
+    idx_ = profile_index;
+    p_ = &profileAt(profile_index);
+    mode_ = p_->cycle_mode;
+    has_override_ = false;
+    strokes_ = StrokeCounter(p_->impact_min_g * 1000.0f, p_->min_cycle_ms ? p_->min_cycle_ms : 250);
+    resetCounters();
+  }
+  // GENERIC only: the 2.2 "cycsrc" setting (0 activity, 1 current, 2 vibration).
+  void setLegacySource(int src) {
+    if (p_->cycle_mode != CycleMode::ACTIVITY) return;
+    mode_ = src == 1 ? CycleMode::CURRENT_PULSE : src == 2 ? CycleMode::PERIODIC_SHOCK : CycleMode::ACTIVITY;
+    configureCycles();
+  }
+  // GENERIC only: the 2.2 cycmin / cycdeb / cycspan settings.
+  void overrideCycles(const CycleConfig& c) {
+    if (p_->cycle_mode == CycleMode::ACTIVITY) { cyc_override_ = c; has_override_ = true; cycles_.configure(c); }
+  }
+  void setModel(const FeatModel& m) {
+    m_ = m;
+    const float gap = m.active_amps - m.idle_amps;
+    const float r = p_->cycle_threshold_ratio;
+    arcs_.configure(m.idle_amps + r * gap, m.idle_amps + (r - 0.15f) * gap,
+                    p_->min_cycle_ms ? p_->min_cycle_ms : 1000, 300, m.idle_amps, m.active_amps);
+    const float iw = workOf(m.c[1]), aw = workOf(m.c[2]);
+    mech_mg_ = iw + fmaxf(10.0f, 0.3f * (aw - iw));
+    configureCycles();
+  }
+  void resetCounters() {
+    cycles_ = CycleCounter();
+    configureCycles();
+    strokes_.reset();
+    arcs_.reset();
+    stops_ = 0;
+    heater_ws_ = 0;
+    last_mech_ = 0;
+    mech_seen_ = false;
+    prev_ = State::OFF;
+  }
+
+  bool ctOnly() const { return p_->w[3] <= 0 && p_->w[4] <= 0 && p_->w[5] <= 0; }
+  // Current window per round. Impact profiles shorten it to one mains cycle: the
+  // flywheel current only has to say on or off, and every millisecond spent on the
+  // CT is a millisecond the accelerometer cannot see a stroke.
+  uint32_t ctWindowMs() const { return mode_ == CycleMode::ACCEL_IMPACT ? 20 : 200; }
+  const MachineProfile& profile() const { return *p_; }
+  int index() const { return idx_; }
+
+  // Every current window. enabled: powered, sensors fine, inrush mask over.
+  void onCt(uint32_t now_ms, float amps, float dt_s, bool powered, bool enabled) {
+    if (mode_ == CycleMode::ARC_BURST) arcs_.update(now_ms, amps, dt_s, powered);
+    if (mode_ == CycleMode::CURRENT_PULSE) cycles_.update(now_ms, amps, enabled);
+  }
+  // Every accelerometer capture (not called in CT-only mode).
+  void onCapture(uint32_t t0_ms, uint32_t end_ms, const float* const axes[3], int n, float hz,
+                 const VibBands& vb, bool enabled) {
+    if (mode_ == CycleMode::ACCEL_IMPACT && enabled) strokes_.feed(axes, n, hz, t0_ms);
+    if (mode_ == CycleMode::PERIODIC_SHOCK) cycles_.update(end_ms, vb.work_mg, enabled);
+    if (enabled && m_.valid && vb.work_mg >= mech_mg_) { last_mech_ = end_ms; mech_seen_ = true; }
+  }
+
+  // Override of this second's verdict for StateEngine::update (force), or -1.
+  // Event-driven profiles decide ACTIVE from mechanical events, not from averages:
+  //  - press (flywheel_impact_primary): a stroke within idle_grace_s (at least 3 periods)
+  //  - molder (heater_trap_filter): platen movement within idle_grace_s. Current alone,
+  //    however high, is the barrel heaters: IDLE.
+  int gate(uint32_t now_ms, const Classification& c, bool powered) const {
+    (void)c;
+    if (!powered) return -1;
+    if (p_->rules & RULE_FLYWHEEL_IMPACT_PRIMARY) {
+      const uint32_t hold = std::max<uint32_t>((uint32_t)p_->idle_grace_s * 1000u, 3 * strokes_.periodMs());
+      return strokes_.any() && now_ms - strokes_.lastStrokeMs() < hold ? (int)State::ACTIVE : (int)State::IDLE;
+    }
+    if (p_->rules & RULE_HEATER_TRAP_FILTER) return mechRecent(now_ms) ? (int)State::ACTIVE : (int)State::IDLE;
+    return -1;
+  }
+  bool eventDriven() const { return (p_->rules & (RULE_FLYWHEEL_IMPACT_PRIMARY | RULE_HEATER_TRAP_FILTER)) != 0; }
+  bool mechRecent(uint32_t now_ms) const {
+    return mech_seen_ && now_ms - last_mech_ < (uint32_t)p_->idle_grace_s * 1000u;
+  }
+
+  // Once per feature tick, after the engine. state: the engine's reported state.
+  void onTick(uint32_t now_ms, float dt_s, State state, bool masked, float active_score, float watts) {
+    if (mode_ == CycleMode::ACTIVITY) cycles_.update(now_ms, active_score, state != State::OFF && !masked);
+    if (mode_ == CycleMode::RHYTHM_TICK && prev_ == State::ACTIVE && state != State::ACTIVE) stops_++;
+    if ((p_->rules & RULE_HEATER_TRAP_FILTER) && state == State::IDLE && !mechRecent(now_ms))
+      heater_ws_ += watts * dt_s;
+    prev_ = state;
+  }
+
+  // Cycles, strokes, beads or loom stops, by the profile's cycle mode.
+  uint32_t count() const {
+    switch (mode_) {
+      case CycleMode::ACCEL_IMPACT: return strokes_.count();
+      case CycleMode::ARC_BURST: return arcs_.beads();
+      case CycleMode::RHYTHM_TICK: return stops_;
+      case CycleMode::NONE: return 0;
+      default: return cycles_.count();
+    }
+  }
+  uint32_t lastCycleMs() const {
+    return mode_ == CycleMode::ACCEL_IMPACT ? strokes_.periodMs() : cycles_.lastCycleMs();
+  }
+  uint8_t flags() const {
+    return (p_->rules & RULE_DOUBLE_HIT_WATCH) && strokes_.doubleHit() ? FLT_DOUBLE_HIT : 0;
+  }
+  float arcS() const { return arcs_.arcS(); }
+  float heaterWs() const { return heater_ws_; }
+  const StrokeCounter& strokes() const { return strokes_; }
+  const ArcTracker& arcs() const { return arcs_; }
+  CycleMode mode() const { return mode_; }
+
+  // What the rest of the firmware takes from the profile.
+  EngineConfig engineConfig(EngineConfig e) const {
+    // Event-driven profiles already hold ACTIVE for idle_grace_s after the last event.
+    e.idle_grace_ms = eventDriven() ? 2000u : (uint32_t)p_->idle_grace_s * 1000u;
+    e.inrush_mask_ms = (uint32_t)(p_->inrush_mask_s * 1000.0f);
+    return e;
+  }
+  FaultConfig faultConfig(FaultConfig f) const {
+    f.air_cut = (p_->rules & RULE_AIR_CUT_DETECTOR) != 0;
+    f.cavitation = (p_->rules & RULE_DRY_RUN_CAVITATION) != 0;
+    return f;
+  }
+  AttendConfig attendConfig(AttendConfig a) const {
+    a.abandon_ms = p_->abandoned_idle_min ? (uint32_t)p_->abandoned_idle_min * 60000u : 0x7FFFFFFFu;
+    return a;
+  }
+  float knockMinMg() const { return p_->setup_knock_min_g * 1000.0f; }  // 0 = no knock detection
+  float shockRatio() const { return p_->shock_ratio > 0 ? p_->shock_ratio : 1e9f; }
+  bool relaxedModel() const { return eventDriven(); }
+  const char* label(State s) const {
+    return s == State::ACTIVE ? p_->label_active : s == State::IDLE ? p_->label_idle :
+           s == State::OFF ? p_->label_off : stateName(s);
+  }
+
+ private:
+  void configureCycles() {
+    if (has_override_) { cycles_.configure(cyc_override_); return; }
+    CycleConfig c;
+    c.min_cycle_ms = p_->min_cycle_ms ? p_->min_cycle_ms : 3000;
+    c.min_rel_span = p_->cycle_threshold_ratio;
+    if (mode_ == CycleMode::CURRENT_PULSE) c.min_span = 0.3f;
+    else if (mode_ == CycleMode::PERIODIC_SHOCK) c.min_span = 10.0f;
+    else { c.min_span = 0.5f; c.min_rel_span = 0.3f; }
+    cycles_.configure(c);
+  }
+  int idx_ = 0;
+  const MachineProfile* p_ = &MACHINE_PROFILES[0];
+  CycleMode mode_ = CycleMode::ACTIVITY;
+  FeatModel m_;
+  CycleCounter cycles_;
+  StrokeCounter strokes_;
+  ArcTracker arcs_;
+  float mech_mg_ = 1e9f, heater_ws_ = 0;
+  uint32_t last_mech_ = 0, stops_ = 0;
+  bool mech_seen_ = false, has_override_ = false;
+  CycleConfig cyc_override_;
+  State prev_ = State::OFF;
 };
 
 // ---------- SHA-256 and HMAC-SHA256 ----------

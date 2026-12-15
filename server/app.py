@@ -34,6 +34,7 @@ import chat  # noqa: E402
 import hooks  # noqa: E402
 import mdns  # noqa: E402
 import oee  # noqa: E402
+import profiles  # noqa: E402
 import qr  # noqa: E402
 DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 DEVICE_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
@@ -45,9 +46,11 @@ REQUIRED = ("off_s", "idle_s", "active_s", "fault_s", "idle_wh", "active_wh",
 OPTIONAL = ("detached_s", "active_amps", "active_mg", "queued",
             "setup_s", "abandoned_s", "conf", "flags", "cycle_count", "last_cycle_ms",
             "vib_low_hz", "vib_mid_hz", "vib_high_hz", "heap_free", "uptime_s",
+            "arc_s", "heater_wh", "vel_rms_mm_s",
             "inrush_peak_a", "ramp_ms", "starts")
 # Keep in step with firmware/monitor/monitor_core.h FaultFlag and sim/virtual_factory.py.
-FLAG_NAMES = {1: "MOTOR_STALL_JAM", 2: "GHOST_ACTIVE_DRY_RUN", 4: "TOOL_BEARING_WEAR"}
+FLAG_NAMES = {1: "MOTOR_STALL_JAM", 2: "GHOST_ACTIVE_DRY_RUN", 4: "TOOL_BEARING_WEAR",
+              8: "DRY_RUN_CAVITATION", 16: "DOUBLE_HIT"}
 IDLE_SUBS = ("", "IDLE_SETUP", "IDLE_ABANDONED")
 FLAG_TEXT = {
     1: "motor stall / jam: current is far above normal and nothing is vibrating. Switch it off "
@@ -57,7 +60,12 @@ FLAG_TEXT = {
     4: "tool / bearing wear: current and high-frequency vibration have both been creeping up "
        "above this machine's own baseline. Plan a tool change or bearing check.",
 }
-FLAG_REPEAT_S = {1: 1800, 2: 2 * 3600, 4: 12 * 3600}
+FLAG_TEXT[8] = ("dry run / cavitation: current has dropped more than 25% while high-frequency "
+                "vibration rose more than 40%. The pump is starved: check the suction side, the tank "
+                "level and the strainer, and stop it before the seal burns.")
+FLAG_TEXT[16] = ("double hit: a second impact inside one stroke. Check the clutch and brake before "
+                 "the next shift; a press that double-strokes is a safety risk.")
+FLAG_REPEAT_S = {1: 1800, 2: 2 * 3600, 4: 12 * 3600, 8: 1800, 16: 1800}
 REASONS = ("Tool Change", "Maintenance", "No Material", "Setup", "No Operator", "Other")
 COMMANDS = ("cal_off", "cal_idle", "cal_active", "cal_abort", "cal_clear")
 
@@ -111,8 +119,10 @@ class Shift:
 
 
 class Machine:
-    def __init__(self, device, name, cost_per_hour, shifts, tariff=None, peak_kw=0.0, target_cycle_s=0.0):
+    def __init__(self, device, name, cost_per_hour, shifts, tariff=None, peak_kw=0.0, target_cycle_s=0.0,
+                 profile=""):
         self.device, self.name, self.cost_per_hour, self.shifts = device, name, cost_per_hour, shifts
+        self.profile = profile
         self.tariff, self.peak_kw, self.target_cycle_s = tariff, peak_kw, target_cycle_s
 
     def shift_at(self, ts, tz):
@@ -184,7 +194,14 @@ class Config:
                        float(m.get("cost_per_hour", self.default["cost_per_hour"])), shifts,
                        float(m.get("tariff_per_kwh", self.default.get("tariff_per_kwh", self.tariff))),
                        float(m.get("peak_kw", self.default.get("peak_kw", 0))),
-                       float(m.get("target_cycle_s", self.default.get("target_cycle_s", 0))))
+                       float(m.get("target_cycle_s", self.default.get("target_cycle_s", 0))),
+                       self._profile_id(dev, m.get("profile", "")))
+
+    @staticmethod
+    def _profile_id(dev, pid):
+        if pid and pid not in profiles.PROFILES:
+            raise ValueError(f"factory.json: {dev} has unknown profile {pid}")
+        return pid
 
     def machine(self, dev):
         if dev not in self.machines:
@@ -279,7 +296,7 @@ def validate(data):
     if isinstance(rssi, bool) or not isinstance(rssi, (int, float)) or not -130 <= rssi <= 0:
         raise ValueError("bad rssi")
     rec["rssi"] = int(rssi)
-    rec["flags"] = int(rec["flags"]) & 7
+    rec["flags"] = int(rec["flags"]) & 31
     rec["conf"] = min(100, rec["conf"])
     if data.get("state") not in STATES:
         raise ValueError("bad state")
@@ -290,6 +307,14 @@ def validate(data):
     if sub not in IDLE_SUBS:
         raise ValueError("bad idle_sub")
     rec["idle_sub"] = sub
+    prof = data.get("profile", "")
+    if prof != "" and prof not in profiles.PROFILES:
+        raise ValueError("bad profile")
+    rec["profile"] = prof
+    zone = data.get("iso_zone", "")
+    if zone not in ("", "A", "B", "C", "D"):
+        raise ValueError("bad iso_zone")
+    rec["iso_zone"] = zone
     for key, limit in (("fw", 16), ("cal", 96), ("reset_reason", 16)):
         v = data.get(key, "")
         if not isinstance(v, str):
@@ -340,6 +365,10 @@ MIGRATIONS = [
     ("status", "flag_alert_4", "REAL DEFAULT 0"), ("status", "abandon_alert_ts", "REAL DEFAULT 0"),
     ("status", "last_state", "TEXT DEFAULT ''"), ("status", "last_flags", "INTEGER DEFAULT 0"),
     ("status", "peak_alert_ts", "REAL DEFAULT 0"),
+    ("readings", "arc_s", "REAL DEFAULT 0"), ("readings", "heater_wh", "REAL DEFAULT 0"),
+    ("readings", "vel_rms", "REAL DEFAULT 0"), ("readings", "iso_zone", "TEXT DEFAULT ''"),
+    ("status", "profile", "TEXT DEFAULT ''"), ("status", "profile_want", "TEXT DEFAULT ''"),
+    ("status", "flag_alert_8", "REAL DEFAULT 0"), ("status", "flag_alert_16", "REAL DEFAULT 0"),
 ]
 
 
@@ -371,10 +400,12 @@ class Monitor:
                 "INSERT OR IGNORE INTO readings(device,boot,seq,ts,off_s,idle_s,active_s,fault_s,"
                 "idle_wh,active_wh,amps,vib_mg,peak_hz,state,anomaly,detached_s,active_amps,"
                 "active_mg,rssi,setup_s,abandoned_s,conf,flags,cycle_count,last_cycle_ms,"
-                "vib_low,vib_mid,vib_high,idle_sub) VALUES (:device,:boot,:seq,:ts,:off_s,:idle_s,"
+                "vib_low,vib_mid,vib_high,idle_sub,arc_s,heater_wh,vel_rms,iso_zone) VALUES "
+                "(:device,:boot,:seq,:ts,:off_s,:idle_s,"
                 ":active_s,:fault_s,:idle_wh,:active_wh,:amps,:vib_mg,:peak_hz,:state,:anomaly,"
                 ":detached_s,:active_amps,:active_mg,:rssi,:setup_s,:abandoned_s,:conf,:flags,"
-                ":cycle_count,:last_cycle_ms,:vib_low_hz,:vib_mid_hz,:vib_high_hz,:idle_sub)",
+                ":cycle_count,:last_cycle_ms,:vib_low_hz,:vib_mid_hz,:vib_high_hz,:idle_sub,"
+                ":arc_s,:heater_wh,:vel_rms_mm_s,:iso_zone)",
                 {**rec, "ts": ts})
             if rec["starts"] > 0:   # each motor start the firmware measured, once
                 self.db.execute("INSERT OR IGNORE INTO starts VALUES (?,?,?,?,?,?,?)",
@@ -384,9 +415,10 @@ class Monitor:
                             "VALUES (?,?,0)", (dev, now))
             st = self.db.execute("SELECT * FROM status WHERE device=?", (dev,)).fetchone()
             self.db.execute("UPDATE status SET last_seen=?, offline_alerted=0, cal=?, fw=?, "
-                            "queued=?, heap_free=?, uptime_s=?, reset_reason=? WHERE device=?",
+                            "queued=?, heap_free=?, uptime_s=?, reset_reason=?, "
+                            "profile=CASE WHEN ?='' THEN profile ELSE ? END WHERE device=?",
                             (now, rec["cal"], rec["fw"], int(rec["queued"]), int(rec["heap_free"]),
-                             int(rec["uptime_s"]), rec["reset_reason"], dev))
+                             int(rec["uptime_s"]), rec["reset_reason"], rec["profile"], rec["profile"], dev))
             if cur.rowcount and ts > st["last_ts"]:  # new and in order
                 self._rules(rec, st, ts, now)
 
@@ -639,12 +671,65 @@ class Monitor:
     # ----- dashboard actions -----
 
     def set_command(self, dev, cmd):
-        if cmd not in COMMANDS:
+        if cmd not in COMMANDS and not (isinstance(cmd, str) and cmd.startswith("profile:")
+                                        and cmd[8:] in profiles.PROFILES):
             raise ValueError("bad command")
         with self.lock, self.db:
             if not self.db.execute("UPDATE status SET pending_cmd=? WHERE device=?",
                                    (cmd, dev)).rowcount:
                 raise KeyError(dev)
+
+    def set_profile(self, dev, pid):
+        """Setup wizard: remember the choice and send it to the device, which switches,
+        sets its accelerometer range and asks for the 3 calibration steps."""
+        if pid not in profiles.PROFILES:
+            raise ValueError("bad profile")
+        with self.lock, self.db:
+            if not self.db.execute("UPDATE status SET profile_want=?, pending_cmd=? WHERE device=?",
+                                   (pid, "profile:" + pid, dev)).rowcount:
+                raise KeyError(dev)
+
+    def profile_of(self, dev, st=None):
+        """factory.json > the wizard's choice > what the device reports > GENERIC."""
+        m = self.cfg.machine(dev)
+        if m.profile:
+            return profiles.get(m.profile)
+        if st is None:
+            st = self.db.execute("SELECT * FROM status WHERE device=?", (dev,)).fetchone()
+        if st:
+            return profiles.get(st["profile_want"] or st["profile"])
+        return profiles.GENERIC
+
+    def machine_kpis(self, dev, now, prof, st=None):
+        """Sums for the profile-native KPIs, this shift (or today)."""
+        m = self.cfg.machine(dev)
+        start, _ = self._window(m, now)
+        rows = self._paid_rows(dev, start, now)
+        o = self.oee_machine(dev, now)
+        week = [dict(r) for r in self.db.execute(
+            "SELECT * FROM readings WHERE device=? AND ts>?", (dev, now - 7 * 86400))]
+        night = [r for r in week if not m.paid(r["ts"] - 1, self.cfg.tz)]
+        night_kwh = sum(r["active_wh"] for r in night) / 1000
+        span_days = min(7.0, max(1.0, (now - min(r["ts"] for r in week)) / 86400)) if week else 7.0
+        best = self.db.execute(
+            "SELECT MIN(last_cycle_ms) b FROM readings WHERE device=? AND ts>? AND last_cycle_ms>0 "
+            "AND state='ACTIVE'", (dev, now - 7 * 86400)).fetchone()["b"]
+        last_vel = self.db.execute(
+            "SELECT vel_rms FROM readings WHERE device=? AND vel_rms>0 AND ts>? ORDER BY ts DESC LIMIT 1",
+            (dev, now - 2 * self.cfg.heartbeat_s)).fetchone()
+        heater_kwh = sum(r["heater_wh"] or 0 for r in rows) / 1000
+        data = {
+            "active_s": sum(r["active_s"] for r in rows), "idle_s": sum(r["idle_s"] for r in rows),
+            "parts": o["parts"], "avg_cycle_s": o["avg_cycle_s"], "oee": o["oee"]["oee"],
+            "golden_cycle_s": m.target_cycle_s or (best / 1000 if best else None),
+            "arc_s": sum(r["arc_s"] or 0 for r in rows),
+            "heater_kwh": heater_kwh, "heater_cost": heater_kwh * m.tariff,
+            "leak_cost_month": night_kwh / span_days * 30 * m.tariff,
+            "setup_s": sum(r["setup_s"] or 0 for r in rows),
+            "abandoned_s": sum(r["abandoned_s"] or 0 for r in rows),
+            "vel_mm_s": last_vel["vel_rms"] if last_vel else 0,
+        }
+        return profiles.kpis(prof, data, self.cfg.currency)
 
     def take_command(self, dev):
         with self.lock, self.db:
@@ -703,9 +788,17 @@ class Monitor:
                         segs[-1][1] = r["ts"]
                     else:
                         segs.append([a, r["ts"], r["state"]])
+                prof = self.profile_of(dev, st)
+                state = (last["state"] if last else "OFF") if online else "OFFLINE"
                 out.append({
                     "device": dev, "name": m.name,
-                    "state": (last["state"] if last else "OFF") if online else "OFFLINE",
+                    "state": state,
+                    "state_label": profiles.label(prof, state),
+                    "profile": prof["id"], "profile_name": prof["name"],
+                    "profile_reported": (st["profile"] or "GENERIC") if st else "",
+                    "profile_pending": bool(st and st["profile_want"] and
+                                            st["profile_want"] != (st["profile"] or "GENERIC")),
+                    "kpis": self.machine_kpis(dev, now, prof, st) if st else [],
                     "last_seen_s": round(now - st["last_seen"]) if st else None,
                     "amps": last["amps"] if last else 0, "vib_mg": last["vib_mg"] if last else 0,
                     "peak_hz": last["peak_hz"] if last else 0, "rssi": last["rssi"] if last else 0,
@@ -1049,6 +1142,10 @@ def make_handler(monitor):
                 return self._reply(200, pages["tv"], "text/html")
             if url.path == "/api/tv":
                 return self._json(monitor.tv())
+            if url.path == "/api/profiles":
+                return self._json({"order": profiles.ORDER,
+                                   "profiles": [profiles.public(profiles.get(p))
+                                                for p in profiles.ORDER + ["GENERIC"]]})
             if url.path == "/api/oee":
                 return self._json(monitor.oee_all())
             if url.path == "/api/backup.db":
@@ -1115,7 +1212,7 @@ def make_handler(monitor):
             # A custom header cannot be sent cross-site without CORS, which we never allow.
             if self.headers.get("X-Requested-With") != "dashboard":
                 return self._reply(403, "missing X-Requested-With")
-            m = re.fullmatch(r"/api/(machines|events)/([A-Za-z0-9_-]{1,32})/(command|snooze|tag)", path)
+            m = re.fullmatch(r"/api/(machines|events)/([A-Za-z0-9_-]{1,32})/(command|snooze|tag|profile)", path)
             if not m:
                 return self._reply(404)
             kind, ident, action = m.groups()
@@ -1123,6 +1220,8 @@ def make_handler(monitor):
                 body = self._body()
                 if kind == "machines" and action == "command":
                     monitor.set_command(ident, body.get("cmd"))
+                elif kind == "machines" and action == "profile":
+                    monitor.set_profile(ident, body.get("profile"))
                 elif kind == "machines" and action == "snooze":
                     monitor.snooze(ident, float(body.get("minutes", 0)))
                 elif kind == "events" and action == "tag":

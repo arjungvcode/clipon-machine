@@ -28,6 +28,10 @@ const char* accelName(AccelType t);
 
 // Finds the accelerometer on I2C, checks its ID and configures it.
 AccelInfo accelProbe();
+// Full-scale range in g (4, 8 or 16; anything else is treated as 16). Stored and
+// re-applied by accelProbe(). Returns false if no accelerometer answers.
+bool accelSetRange(uint8_t g);
+uint8_t accelRange();
 // Fills n samples per axis in mg. Returns false on bus error or timeout (the
 // bus is then recovered). overrun is set if the FIFO overflowed.
 bool accelRead(float* x_mg, float* y_mg, float* z_mg, int n, bool& overrun);

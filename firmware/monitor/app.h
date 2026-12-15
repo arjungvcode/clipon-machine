@@ -13,7 +13,8 @@ struct Settings {
   int phases;
   float volts, pfIdle, pfActive;
   bool sign;                 // HMAC-SHA256 signed uploads (API key never sent)
-  int cycSource;             // 0 activity score, 1 current, 2 vibration
+  int cycSource;             // 0 activity score, 1 current, 2 vibration (GENERIC profile only)
+  String profile;            // machine profile id (machine_profiles.h), GENERIC by default
   uint32_t idleGraceS;       // ACTIVE -> IDLE only after this many seconds
   uint32_t cycMinMs, cycDebounceMs;
   float cycMinSpan;
@@ -43,6 +44,11 @@ struct Record {
   float inrush_peak_a;               // latest motor start: highest 200 ms RMS window
   uint32_t ramp_ms, starts;          // ...time to settle, and starts measured since boot
   bool ramp_timeout;                 // the latest start never settled
+  float arc_s;                       // welder: arc-on seconds in this interval
+  float heater_wh;                   // molder: idle energy with no platen movement (barrel heaters)
+  float vel_mm_s;                    // ISO 20816-3 RMS velocity while powered
+  char iso_zone;                     // A-D, '-' when the profile has no ISO group or nothing was measured
+  int8_t profile;                    // index into MACHINE_PROFILES
   uint8_t state;
   bool anomaly;
 };

@@ -32,6 +32,8 @@ void loadSettings(Settings& s) {
   s.pfActive = p.getFloat("pfact", PF_ACTIVE);
   s.sign = p.getBool("sign", true);
   s.cycSource = p.getInt("cycsrc", CYCLE_SOURCE);
+  s.profile = p.getString("profile", "GENERIC");
+  if (mon::findProfile(s.profile.c_str()) < 0) s.profile = "GENERIC";
   s.idleGraceS = p.getUInt("grace", IDLE_GRACE_S);
   s.cycMinMs = p.getUInt("cycmin", CYCLE_MIN_MS);
   s.cycDebounceMs = p.getUInt("cycdeb", CYCLE_DEBOUNCE_MS);
@@ -60,6 +62,7 @@ void saveSettings(const Settings& s) {
   p.putFloat("pfact", s.pfActive);
   p.putBool("sign", s.sign);
   p.putInt("cycsrc", s.cycSource);
+  p.putString("profile", s.profile);
   p.putUInt("grace", s.idleGraceS);
   p.putUInt("cycmin", s.cycMinMs);
   p.putUInt("cycdeb", s.cycDebounceMs);
@@ -121,6 +124,14 @@ String applySetting(Settings& s, const String& key, const String& value) {
   } else if (key == "sign") {
     if (value != "on" && value != "off") return "sign is on or off";
     s.sign = value == "on";
+  } else if (key == "profile") {
+    String id = value;
+    id.trim();
+    id.toUpperCase();
+    const int i = mon::findProfile(id.c_str());
+    if (i < 0) return "profile: one of the 12 ids (type 'profiles'), or GENERIC";
+    if (id != s.profile) s.idleGraceS = mon::profileAt(i).idle_grace_s;  // the profile's grace
+    s.profile = id;
   } else if (key == "cycsrc") {
     if (value != "activity" && value != "current" && value != "vibration")
       return "cycsrc is activity, current or vibration";
@@ -149,7 +160,8 @@ String settingsSummary(const Settings& s) {
            "device=%s ssid=%s server=%s apikey=%s admin=%s ca=%s\n"
            "ct=%s turns=%.0f burden=%.1f apv=%.1f -> %.2f A/V (max %.0f A rms) noise=%.2f\n"
            "phases=%d volts=%.0f pfidle=%.2f pfactive=%.2f\n"
-           "sign=%s cycsrc=%s cycmin=%lu ms cycdeb=%lu ms cycspan=%.2f grace=%lu s",
+           "sign=%s cycsrc=%s cycmin=%lu ms cycdeb=%lu ms cycspan=%.2f grace=%lu s\nprofile=%s",
+
            s.device.c_str(), s.ssid.c_str(), s.server.c_str(),
            s.apiKey.length() ? "set" : "missing", s.admin.length() ? "set" : "missing",
            s.ca.length() ? "set" : "none", s.ctVoltage ? "voltage" : "current", s.turns,
@@ -158,6 +170,6 @@ String settingsSummary(const Settings& s) {
            s.phases, s.volts, s.pfIdle, s.pfActive, s.sign ? "on" : "off",
            s.cycSource == 0 ? "activity" : s.cycSource == 1 ? "current" : "vibration",
            (unsigned long)s.cycMinMs, (unsigned long)s.cycDebounceMs, s.cycMinSpan,
-           (unsigned long)s.idleGraceS);
+           (unsigned long)s.idleGraceS, s.profile.c_str());
   return buf;
 }
