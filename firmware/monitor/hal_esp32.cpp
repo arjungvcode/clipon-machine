@@ -4,10 +4,17 @@
 #include <WiFi.h>
 #include <Wire.h>
 #include <esp_arduino_version.h>
+#include <esp_ota_ops.h>
+#include <esp_system.h>
 #include <esp_task_wdt.h>
 
 #include "hal.h"
 #include "hw_config.h"
+
+// Tells the Arduino core NOT to confirm a new OTA image at boot (its default), so
+// that net.cpp can confirm it only after Wi-Fi and the first server heartbeat work.
+// Needs a core built with CONFIG_APP_ROLLBACK_ENABLE (true for 2.0.9 and 3.x).
+extern "C" bool verifyRollbackLater() { return true; }
 
 namespace hal {
 
@@ -210,5 +217,37 @@ bool accelRead(float* x, float* y, float* z, int n, bool& overrun) {
 bool bootPressed() { return digitalRead(PIN_BOOT) == LOW; }
 void led(bool on) { digitalWrite(PIN_LED, on ? HIGH : LOW); }
 int wifiRssi() { return WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0; }
+
+uint32_t freeHeap() { return ESP.getFreeHeap(); }
+
+const char* resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "POWERON";
+    case ESP_RST_EXT: return "EXT";
+    case ESP_RST_SW: return "SW";
+    case ESP_RST_PANIC: return "PANIC";
+    case ESP_RST_INT_WDT: return "INT_WDT";
+    case ESP_RST_TASK_WDT: return "TASK_WDT";
+    case ESP_RST_WDT: return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    default: return "OTHER";
+  }
+}
+
+bool otaPendingVerify() {
+  esp_ota_img_states_t st;
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  return running && esp_ota_get_state_partition(running, &st) == ESP_OK &&
+         st == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
+void otaMarkValid() { esp_ota_mark_app_valid_cancel_rollback(); }
+
+[[noreturn]] void otaRollback() {
+  esp_ota_mark_app_invalid_rollback_and_reboot();
+  ESP.restart();  // only reached when there is no previous image to return to
+  for (;;) {}
+}
 
 }  // namespace hal

@@ -12,6 +12,11 @@ struct Settings {
   float turns, burden, ratedApv, noiseAmps;
   int phases;
   float volts, pfIdle, pfActive;
+  bool sign;                 // HMAC-SHA256 signed uploads (API key never sent)
+  int cycSource;             // 0 activity score, 1 current, 2 vibration
+  uint32_t idleGraceS;       // ACTIVE -> IDLE only after this many seconds
+  uint32_t cycMinMs, cycDebounceMs;
+  float cycMinSpan;
 
   float ampsPerVolt() const { return mon::ctAmpsPerVolt(ctVoltage, ratedApv, turns, burden); }
   bool configured() const {
@@ -31,6 +36,13 @@ struct Record {
   uint32_t seq, end_ms;
   float off_s, idle_s, active_s, fault_s, detached_s, idle_wh, active_wh;
   float amps, vib_mg, peak_hz, active_amps, active_mg;
+  float vib_low, vib_mid, vib_high;  // mg RMS: <20 Hz, 20-120 Hz, >120 Hz (interval mean)
+  float setup_s, abandoned_s;        // idle time with an operator at the machine / unattended
+  uint8_t conf, flags, attend;       // classifier confidence 0-100, fault bits, Attend
+  uint32_t cycles, last_cycle_ms;    // cycles counted in this interval; latest cycle time
+  float inrush_peak_a;               // latest motor start: highest 200 ms RMS window
+  uint32_t ramp_ms, starts;          // ...time to settle, and starts measured since boot
+  bool ramp_timeout;                 // the latest start never settled
   uint8_t state;
   bool anomaly;
 };
@@ -51,6 +63,13 @@ struct Snapshot {
   uint32_t hints;
   int queued;
   uint32_t dropped, uptime_s;
+  float vib_low, vib_mid, vib_high;
+  float i_std, i_crest, inrush_peak_a, low_conf_s;
+  uint8_t conf, flags, attend;
+  bool shock, masked;
+  uint32_t cycle_count, last_cycle_ms;
+  uint32_t ramp_ms, starts;     // latest motor start: time to settle; starts measured since boot
+  bool ramp_timeout;
 };
 
 // Implemented in main.cpp, called from the network task (thread safe).

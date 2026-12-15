@@ -30,6 +30,12 @@ void loadSettings(Settings& s) {
   s.volts = p.getFloat("volts", LINE_VOLTS);
   s.pfIdle = p.getFloat("pfidle", PF_IDLE);
   s.pfActive = p.getFloat("pfact", PF_ACTIVE);
+  s.sign = p.getBool("sign", true);
+  s.cycSource = p.getInt("cycsrc", CYCLE_SOURCE);
+  s.idleGraceS = p.getUInt("grace", IDLE_GRACE_S);
+  s.cycMinMs = p.getUInt("cycmin", CYCLE_MIN_MS);
+  s.cycDebounceMs = p.getUInt("cycdeb", CYCLE_DEBOUNCE_MS);
+  s.cycMinSpan = p.getFloat("cycspan", CYCLE_MIN_SPAN);
   p.end();
 }
 
@@ -52,6 +58,12 @@ void saveSettings(const Settings& s) {
   p.putFloat("volts", s.volts);
   p.putFloat("pfidle", s.pfIdle);
   p.putFloat("pfact", s.pfActive);
+  p.putBool("sign", s.sign);
+  p.putInt("cycsrc", s.cycSource);
+  p.putUInt("grace", s.idleGraceS);
+  p.putUInt("cycmin", s.cycMinMs);
+  p.putUInt("cycdeb", s.cycDebounceMs);
+  p.putFloat("cycspan", s.cycMinSpan);
   p.end();
 }
 
@@ -66,8 +78,8 @@ String applySetting(Settings& s, const String& key, const String& value) {
   if (key == "ssid") s.ssid = value;
   else if (key == "pass") s.pass = value;
   else if (key == "server") {
-    if (!value.startsWith("http://") && !value.startsWith("https://"))
-      return "server must start with http:// or https://";
+    if (value != "auto" && !value.startsWith("http://") && !value.startsWith("https://"))
+      return "server must be auto, http://... or https://...";
     s.server = value;
     while (s.server.endsWith("/")) s.server.remove(s.server.length() - 1);
   } else if (key == "apikey") {
@@ -106,6 +118,25 @@ String applySetting(Settings& s, const String& key, const String& value) {
   } else if (key == "pfactive") {
     if (!number(value, 0.05f, 1, f)) return "pfactive: 0.05-1";
     s.pfActive = f;
+  } else if (key == "sign") {
+    if (value != "on" && value != "off") return "sign is on or off";
+    s.sign = value == "on";
+  } else if (key == "cycsrc") {
+    if (value != "activity" && value != "current" && value != "vibration")
+      return "cycsrc is activity, current or vibration";
+    s.cycSource = value == "activity" ? 0 : value == "current" ? 1 : 2;
+  } else if (key == "grace") {
+    if (!number(value, 2, 600, f)) return "grace: 2-600 seconds";
+    s.idleGraceS = (uint32_t)f;
+  } else if (key == "cycmin") {
+    if (!number(value, 1000, 600000, f)) return "cycmin: 1000-600000 ms";
+    s.cycMinMs = (uint32_t)f;
+  } else if (key == "cycdeb") {
+    if (!number(value, 0, 10000, f)) return "cycdeb: 0-10000 ms";
+    s.cycDebounceMs = (uint32_t)f;
+  } else if (key == "cycspan") {
+    if (!number(value, 0.01f, 10000, f)) return "cycspan: 0.01-10000 (A or mg)";
+    s.cycMinSpan = f;
   } else {
     return "unknown setting " + key;
   }
@@ -113,16 +144,20 @@ String applySetting(Settings& s, const String& key, const String& value) {
 }
 
 String settingsSummary(const Settings& s) {
-  char buf[400];
+  char buf[640];
   snprintf(buf, sizeof(buf),
            "device=%s ssid=%s server=%s apikey=%s admin=%s ca=%s\n"
            "ct=%s turns=%.0f burden=%.1f apv=%.1f -> %.2f A/V (max %.0f A rms) noise=%.2f\n"
-           "phases=%d volts=%.0f pfidle=%.2f pfactive=%.2f",
+           "phases=%d volts=%.0f pfidle=%.2f pfactive=%.2f\n"
+           "sign=%s cycsrc=%s cycmin=%lu ms cycdeb=%lu ms cycspan=%.2f grace=%lu s",
            s.device.c_str(), s.ssid.c_str(), s.server.c_str(),
            s.apiKey.length() ? "set" : "missing", s.admin.length() ? "set" : "missing",
            s.ca.length() ? "set" : "none", s.ctVoltage ? "voltage" : "current", s.turns,
            s.burden, s.ratedApv, s.ampsPerVolt(),
            mon::ctMaxAmps(s.ampsPerVolt(), BIAS_NOMINAL_MV - ADC_LO_MV), s.noiseAmps,
-           s.phases, s.volts, s.pfIdle, s.pfActive);
+           s.phases, s.volts, s.pfIdle, s.pfActive, s.sign ? "on" : "off",
+           s.cycSource == 0 ? "activity" : s.cycSource == 1 ? "current" : "vibration",
+           (unsigned long)s.cycMinMs, (unsigned long)s.cycDebounceMs, s.cycMinSpan,
+           (unsigned long)s.idleGraceS);
   return buf;
 }

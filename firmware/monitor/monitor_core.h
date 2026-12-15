@@ -8,6 +8,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <algorithm>
+
 namespace mon {
 
 constexpr int FFT_N = 1024;  // must be a power of two
@@ -301,6 +303,27 @@ inline const char* calStepName(CalStep s) {
   }
 }
 
+// ---------- the six features (used by calibration and the classifier) ----------
+
+constexpr int NFEAT = 6;
+enum FeatIndex { F_IRMS = 0, F_ISTD, F_ICREST, F_VLOW, F_VMID, F_VHIGH };
+struct Features { float v[NFEAT]; };
+
+// Running mean and variance (Welford) of the features seen during one step.
+struct FeatureStatsLite {
+  int n = 0;
+  float mean[NFEAT] = {}, m2[NFEAT] = {};
+  void add(const Features& f) {
+    n++;
+    for (int k = 0; k < NFEAT; k++) {
+      const float d = f.v[k] - mean[k];
+      mean[k] += d / n;
+      m2[k] += d * (f.v[k] - mean[k]);
+    }
+  }
+};
+constexpr uint32_t CAL_SETTLE_MS = 5000;
+
 // Averages of one calibration step.
 struct CalStats {
   int n = 0;
@@ -322,8 +345,16 @@ class CalSession {
   void start(CalStep step, uint32_t now_ms, uint32_t duration_ms) {
     step_ = step;
     stats_ = CalStats();
+    feat_ = FeatureStatsLite();
+    started_ms_ = now_ms;
     until_ms_ = now_ms + duration_ms;
   }
+  // Features from the first CAL_SETTLE_MS are dropped: the 8-window load-variance
+  // memory still holds the previous condition.
+  void addFeatures(uint32_t now_ms, bool valid, const Features& f) {
+    if (step_ != CalStep::NONE && valid && now_ms - started_ms_ >= CAL_SETTLE_MS) feat_.add(f);
+  }
+  const FeatureStatsLite& features() const { return feat_; }
   void add(uint32_t now_ms, bool valid, float amps, float mg, const float g[3],
            const float bands[BANDS]) {
     (void)now_ms;
@@ -343,7 +374,8 @@ class CalSession {
  private:
   CalStep step_ = CalStep::NONE;
   CalStats stats_;
-  uint32_t until_ms_ = 0;
+  FeatureStatsLite feat_;
+  uint32_t until_ms_ = 0, started_ms_ = 0;
 };
 
 enum CalWarning : uint8_t { CAL_USES_CURRENT = 1 };
@@ -486,14 +518,16 @@ enum Hint : uint32_t {
   HINT_ACCEL_OVERRUN = 1u << 10,
   HINT_NOT_CALIBRATED = 1u << 11,
   HINT_NOT_ONE_G = 1u << 12,
+  HINT_LOW_CONFIDENCE = 1u << 13,
 };
-constexpr int HINT_COUNT = 13;
+constexpr int HINT_COUNT = 14;
 
 struct DiagInput {
   bool accel_found, accel_id_ok, accel_stuck, accel_overrun;
   float bias_mv, amps, vib_mg, gravity_mg, tilt_deg;
   bool ct_overrange, calibrated, detached, wifi_connected;
   int rssi_dbm;
+  bool low_confidence;  // no calibrated condition has matched for a long time
 };
 
 inline uint32_t diagnose(const DiagInput& d) {
@@ -511,6 +545,7 @@ inline uint32_t diagnose(const DiagInput& d) {
   if (d.ct_overrange) h |= HINT_CT_OVERRANGE;
   if (d.detached) h |= HINT_DETACHED;
   if (!d.calibrated) h |= HINT_NOT_CALIBRATED;
+  else if (d.low_confidence) h |= HINT_LOW_CONFIDENCE;
   if (!d.wifi_connected) h |= HINT_NO_WIFI;
   else if (d.rssi_dbm < -78) h |= HINT_WEAK_WIFI;
   return h;
@@ -531,8 +566,1004 @@ inline const char* hintText(uint32_t bit) {
     case HINT_ACCEL_OVERRUN: return "Accelerometer FIFO overran: I2C too slow for the sample rate";
     case HINT_NOT_CALIBRATED: return "Not calibrated yet: run the 3-step calibration";
     case HINT_NOT_ONE_G: return "Accelerometer does not read 1 g at rest: sensor loose, falling or faulty";
+    case HINT_LOW_CONFIDENCE: return "Readings match none of the calibrated conditions: new spindle speed or load? Recalibrate";
     default: return "";
   }
+}
+
+// ---------- 256-point vibration bands (floor shock rejection) ----------
+//
+// Three bands from one capture: low  < 20 Hz   floor shock, forklifts, neighbours
+//                               mid  20-120 Hz spindle, motor, gears
+//                               high > 120 Hz  chatter, bearing wear
+// A capture whose length is a multiple of 256 is cut into non-overlapping
+// Hann-windowed segments and their power is averaged (Welch), so a 1024-sample
+// capture gives four averages. Values are RMS acceleration in mg.
+constexpr int BAND_FFT_N = 256;
+constexpr float BAND_LOW_MAX_HZ = 20.0f;
+constexpr float BAND_MID_MAX_HZ = 120.0f;
+constexpr float SHOCK_RATIO = 3.0f;    // low-band RMS above 3x the work bands: floor shock
+constexpr float SHOCK_MIN_MG = 30.0f;  // ...and big enough to matter
+
+struct VibBands {
+  float low_mg, mid_mg, high_mg;
+  float work_mg;   // sqrt(mid^2 + high^2): what a working machine produces
+  float gated_mg;  // work_mg, or 0 while floor shock dominates. Feed this to StateDetector.
+  bool shock;
+  Spectrum fine;   // the same capture in the four anomaly bands (10-750 Hz) plus peak_hz
+};
+
+// axes[0..2] each hold n samples in mg, n a positive multiple of BAND_FFT_N.
+// Frequencies above sample_hz / 2 do not exist, so those bands stay empty.
+inline VibBands analyzeBands(const float* const axes[3], int n, float sample_hz,
+                             float shock_ratio = SHOCK_RATIO) {
+  VibBands out = {};
+  if (n < BAND_FFT_N || sample_hz <= 0) return out;
+  const int segs = n / BAND_FFT_N;
+  float re[BAND_FFT_N], im[BAND_FFT_N];
+  float power[BAND_FFT_N / 2] = {};
+  const float scale = 2.0f / ((float)BAND_FFT_N * BAND_FFT_N * 0.375f);  // mean(Hann^2) = 0.375
+  for (int a = 0; a < 3; a++) {
+    for (int s = 0; s < segs; s++) {
+      const float* x = axes[a] + s * BAND_FFT_N;
+      double mean = 0;
+      for (int i = 0; i < BAND_FFT_N; i++) mean += x[i];
+      mean /= BAND_FFT_N;  // removes gravity
+      for (int i = 0; i < BAND_FFT_N; i++) {
+        const float w = 0.5f - 0.5f * cosf(2 * PI_F * i / BAND_FFT_N);
+        re[i] = (x[i] - (float)mean) * w;
+        im[i] = 0;
+      }
+      fft(re, im, BAND_FFT_N);
+      for (int i = 1; i < BAND_FFT_N / 2; i++)
+        power[i] += (re[i] * re[i] + im[i] * im[i]) * scale / segs;
+    }
+  }
+  float low = 0, mid = 0, high = 0;
+  const float bin_hz = sample_hz / BAND_FFT_N;
+  for (int i = 1; i < BAND_FFT_N / 2; i++) {
+    const float f = i * bin_hz;
+    if (f < BAND_LOW_MAX_HZ) low += power[i];
+    else if (f < BAND_MID_MAX_HZ) mid += power[i];
+    else high += power[i];
+  }
+  // The four wider bands used by the anomaly check, and the strongest frequency.
+  float peak = 0;
+  for (int i = 1; i < BAND_FFT_N / 2; i++) {
+    const float f = i * bin_hz;
+    for (int b = 0; b < BANDS; b++) {
+      if (f >= BAND_EDGES_HZ[b] && f < BAND_EDGES_HZ[b + 1]) {
+        out.fine.band_mg[b] += power[i];
+        out.fine.total_mg += power[i];
+        if (power[i] > peak) { peak = power[i]; out.fine.peak_hz = f; }
+      }
+    }
+  }
+  for (int b = 0; b < BANDS; b++) out.fine.band_mg[b] = sqrtf(out.fine.band_mg[b]);
+  out.fine.total_mg = sqrtf(out.fine.total_mg);
+  out.low_mg = sqrtf(low);
+  out.mid_mg = sqrtf(mid);
+  out.high_mg = sqrtf(high);
+  out.work_mg = sqrtf(mid + high);
+  out.shock = out.low_mg > SHOCK_MIN_MG && out.low_mg > shock_ratio * out.work_mg;
+  out.gated_mg = out.shock ? 0.0f : out.work_mg;
+  return out;
+}
+
+// ---------- cycle / part counter ----------
+//
+// Counts pulses in an envelope (RMS current, or work vibration) that rises and
+// falls once per part: a press stroke, a cut, a tool-change cycle. It needs no
+// set-up: the low and high levels are tracked and the trigger sits between
+// them, with hysteresis. Call update() once per measurement window; pulses must
+// last at least two windows, so with the firmware's ~1.5 s window the shortest
+// countable cycle is about 3 s.
+struct CycleConfig {
+  uint32_t min_cycle_ms = 3000;     // rising edges closer than this are one cycle
+  uint32_t debounce_ms = 500;       // a level must hold this long before it counts
+  uint32_t max_cycle_ms = 600000;   // longer gaps are breaks, not cycle times
+  uint32_t tau_ms = 120000;         // how fast the low/high levels forget extremes
+  float min_span = 0.5f;            // pulses smaller than this (envelope units) are noise
+  float min_rel_span = 0.3f;        // ...or smaller than this fraction of the high level
+};
+
+class CycleCounter {
+ public:
+  explicit CycleCounter(const CycleConfig& c = CycleConfig()) : c_(c) {}
+
+  void configure(const CycleConfig& c) { c_ = c; }
+
+  // enabled = false while the machine is off or the sensors are faulty:
+  // the pulse state is cleared but the learned levels are kept.
+  // Returns true when this update counted a new cycle.
+  bool update(uint32_t now_ms, float x, bool enabled = true) {
+    if (!init_) {
+      if (!enabled) { last_ms_ = now_ms; return false; }  // wait for the first real sample
+      floor_ = ceil_ = x; last_ms_ = now_ms; init_ = true;
+    }
+    float alpha = (float)(now_ms - last_ms_) / (float)(c_.tau_ms ? c_.tau_ms : 1);
+    if (alpha > 1) alpha = 1;
+    last_ms_ = now_ms;
+    if (!enabled) {
+      // Not learned from either: the surge of a motor start would otherwise sit in
+      // the high level for minutes and hide every real pulse behind it.
+      high_ = false;
+      pending_ = false;
+      have_start_ = false;
+      return false;
+    }
+    if (x < floor_) floor_ = x; else floor_ += (x - floor_) * alpha;
+    if (x > ceil_) ceil_ = x; else ceil_ -= (ceil_ - x) * alpha;
+    const float span = ceil_ - floor_;
+    float need = c_.min_rel_span * ceil_;
+    if (need < c_.min_span) need = c_.min_span;
+    const bool valid = span >= need;
+    bool want = high_;
+    if (!valid) want = false;
+    else if (!high_ && x >= floor_ + 0.6f * span) want = true;
+    else if (high_ && x <= floor_ + 0.4f * span) want = false;
+    if (want == high_) { pending_ = false; return false; }
+    if (!pending_ || pending_to_ != want) {
+      pending_ = true;
+      pending_to_ = want;
+      pending_since_ = now_ms;
+    }
+    if (now_ms - pending_since_ < c_.debounce_ms) return false;
+    high_ = want;
+    pending_ = false;
+    if (!high_) return false;
+    const uint32_t edge = pending_since_;  // when the level really crossed
+    if (have_start_ && edge - start_ms_ < c_.min_cycle_ms) return false;  // double hit
+    if (have_start_ && edge - start_ms_ <= c_.max_cycle_ms) last_cycle_ms_ = edge - start_ms_;
+    else last_cycle_ms_ = 0;  // first pulse after a break: no cycle time yet
+    start_ms_ = edge;
+    have_start_ = true;
+    count_++;
+    return true;
+  }
+
+  uint32_t count() const { return count_; }           // cycles since boot
+  uint32_t lastCycleMs() const { return last_cycle_ms_; }  // start-to-start, 0 = unknown
+  bool high() const { return high_; }
+  float low() const { return floor_; }
+  float highLevel() const { return ceil_; }
+  void reset() { *this = CycleCounter(c_); }
+
+ private:
+  CycleConfig c_;
+  bool init_ = false, high_ = false, pending_ = false, pending_to_ = false, have_start_ = false;
+  float floor_ = 0, ceil_ = 0;
+  uint32_t last_ms_ = 0, pending_since_ = 0, start_ms_ = 0, last_cycle_ms_ = 0, count_ = 0;
+};
+
+
+// =====================================================================
+// Accuracy engine: rich features -> centroid classifier -> state engine
+// =====================================================================
+//
+// Why not a plain threshold: a VFD pushes 30% 3rd/5th harmonics into the current,
+// an idling spindle can shake as hard as a light cut, a neighbour's punch press
+// shakes the whole floor, and a motor start draws 6x its running current. One
+// threshold on one number gets all of those wrong. Instead six features are
+// taken once a second, compared with what THIS machine looked like during the
+// three calibration steps, and the state only changes after the evidence has
+// lasted long enough: quickly into ACTIVE, slowly out of it.
+
+// ---------- current window with crest factor ----------
+
+struct CtWindow {
+  float mean_mv, amps, peak_amps, crest, p2p_mv;
+  bool overrange;
+};
+
+// One 200 ms window (a whole number of mains cycles). The window's own mean is
+// removed first, so a drifting bias does not matter. amps is the true RMS, so
+// harmonics count as they should; crest = peak / RMS (1.41 for a sine).
+template <typename T>
+inline CtWindow ctWindow(const T* mv, size_t n, float amps_per_volt, float noise_amps,
+                         float lo_mv = -1e9f, float hi_mv = 1e9f) {
+  const CurrentReading r = rmsCurrent(mv, n, amps_per_volt, noise_amps, lo_mv, hi_mv);
+  float peak = 0;
+  for (size_t i = 0; i < n; i++) {
+    const float d = fabsf((float)mv[i] - r.mean_mv);
+    if (d > peak) peak = d;
+  }
+  CtWindow w;
+  w.mean_mv = r.mean_mv;
+  w.amps = r.amps;
+  w.p2p_mv = r.p2p_mv;
+  w.overrange = r.overrange;
+  w.peak_amps = peak / 1000.0f * amps_per_volt;
+  // Below about 0.3 A the window is mostly noise: report a sine's crest.
+  w.crest = r.amps >= 0.3f ? w.peak_amps / r.amps : 1.4142f;
+  return w;
+}
+
+// ---------- the six features ----------
+
+inline const char* featName(int k) {
+  static const char* const n[NFEAT] = {"i_rms", "i_std", "i_crest", "vib_low", "vib_mid", "vib_high"};
+  return k >= 0 && k < NFEAT ? n[k] : "";
+}
+
+// Combines the ~0.5 s measurements into one Features per second.
+// i_std is the spread of the last 8 current windows (load variance: cutting
+// pulses the load, a free-running spindle does not). While floor shock
+// dominates the accelerometer, the last shock-free vibration values are held,
+// so a passing press cannot move the features.
+class FeatureAggregator {
+ public:
+  explicit FeatureAggregator(uint32_t window_ms = 1000) : window_ms_(window_ms) {}
+
+  // Returns true when a new Features is ready (get()).
+  bool add(uint32_t now_ms, const CtWindow& ct, const VibBands& vb) {
+    if (!started_) { start_ms_ = now_ms; started_ = true; }
+    hist_[hi_] = ct.amps;
+    hi_ = (hi_ + 1) % HIST;
+    if (hn_ < HIST) hn_++;
+    sum_sq_ += ct.amps * ct.amps;
+    crest_sum_ += ct.crest;
+    if (!vb.shock) { held_[0] = vb.low_mg; held_[1] = vb.mid_mg; held_[2] = vb.high_mg; }
+    for (int k = 0; k < 3; k++) vib_sq_[k] += held_[k] * held_[k];
+    n_++;
+    if (now_ms - start_ms_ < window_ms_) return false;
+    out_.v[F_IRMS] = sqrtf(sum_sq_ / n_);
+    float mean = 0, var = 0;
+    for (int i = 0; i < hn_; i++) mean += hist_[i];
+    mean /= hn_;
+    for (int i = 0; i < hn_; i++) var += (hist_[i] - mean) * (hist_[i] - mean);
+    out_.v[F_ISTD] = hn_ > 1 ? sqrtf(var / hn_) : 0.0f;
+    out_.v[F_ICREST] = crest_sum_ / n_;
+    for (int k = 0; k < 3; k++) out_.v[F_VLOW + k] = sqrtf(vib_sq_[k] / n_);
+    sum_sq_ = crest_sum_ = 0;
+    vib_sq_[0] = vib_sq_[1] = vib_sq_[2] = 0;
+    n_ = 0;
+    start_ms_ = now_ms;
+    return true;
+  }
+  const Features& get() const { return out_; }
+
+ private:
+  static constexpr int HIST = 8;
+  uint32_t window_ms_, start_ms_ = 0;
+  bool started_ = false;
+  float hist_[HIST] = {};
+  int hi_ = 0, hn_ = 0, n_ = 0;
+  float sum_sq_ = 0, crest_sum_ = 0, vib_sq_[3] = {0, 0, 0}, held_[3] = {0, 0, 0};
+  Features out_ = {};
+};
+
+// ---------- calibration: centroids and spreads ----------
+
+struct Centroid { float mean[NFEAT]; float sd[NFEAT]; };
+
+using FeatureStats = FeatureStatsLite;
+
+inline Centroid centroidOf(const FeatureStats& st) {
+  Centroid c;
+  for (int k = 0; k < NFEAT; k++) {
+    c.mean[k] = st.mean[k];
+    c.sd[k] = st.n > 1 ? sqrtf(st.m2[k] / (st.n - 1)) : 0.0f;
+  }
+  return c;
+}
+
+// Importance of each feature (sum 3: about the number of independent signals).
+// Low-band vibration is where floor shock lives, so it barely votes. Load variance
+// (i_std) votes hard: cutting pulses the load whatever the spindle speed.
+constexpr float FEAT_W[NFEAT] = {0.8f, 0.8f, 0.2f, 0.1f, 0.5f, 0.6f};
+// A feature never counts as more precise than this (noise floor), nor than a
+// percentage of its own level (load and speed drift between calibration and use).
+constexpr float FEAT_FLOOR[NFEAT] = {0.12f, 0.08f, 0.10f, 10.0f, 10.0f, 8.0f};
+constexpr float FEAT_REL[NFEAT] = {0.03f, 0.0f, 0.0f, 0.20f, 0.20f, 0.20f};
+constexpr float SD_MARGIN = 1.5f;  // calibration saw 20 s; the day is longer
+
+inline float featSigma(const Centroid& c, int k) {
+  float s = c.sd[k] * SD_MARGIN;
+  const float floor_ = fmaxf(FEAT_FLOOR[k], FEAT_REL[k] * fabsf(c.mean[k]));
+  return s > floor_ ? s : floor_;
+}
+
+// Weighted squared distance in units of sigma. About 3 for a typical member of
+// the class (a chi-square with 3 degrees of freedom).
+inline float classDistance(const Features& f, const Centroid& c) {
+  float d = 0;
+  for (int k = 0; k < NFEAT; k++) {
+    const float z = (f.v[k] - c.mean[k]) / featSigma(c, k);
+    d += FEAT_W[k] * z * z;
+  }
+  return d;
+}
+
+struct FeatModel {
+  bool valid = false;
+  Centroid c[3];                // OFF, IDLE, ACTIVE (same order as State)
+  float on_amps = 0, off_amps = 0;  // powered-on detector, with hysteresis
+  float idle_amps = 0, active_amps = 0;
+};
+
+struct ModelResult {
+  bool ok;
+  FeatModel model;
+  const char* message;
+};
+
+inline Features asFeatures(const Centroid& c) {
+  Features f;
+  for (int k = 0; k < NFEAT; k++) f.v[k] = c.mean[k];
+  return f;
+}
+
+// Needs the three recorded conditions. Refuses to guess when the evidence is
+// poor, with a message that says what to check.
+inline ModelResult buildModel(const FeatureStats& off, const FeatureStats& idle,
+                              const FeatureStats& active) {
+  ModelResult r = {false, FeatModel(), "ok"};
+  if (off.n < CAL_MIN_SAMPLES || idle.n < CAL_MIN_SAMPLES || active.n < CAL_MIN_SAMPLES) {
+    r.message = "too few good readings in a step: check sensors and repeat it";
+    return r;
+  }
+  const float gap = idle.mean[F_IRMS] - off.mean[F_IRMS];
+  if (gap < 0.3f || idle.mean[F_IRMS] < off.mean[F_IRMS] * 2) {
+    r.message = "idle current is too close to off current: is the CT around one "
+                "live conductor, with the jaws closed?";
+    return r;
+  }
+  FeatModel& m = r.model;
+  m.c[0] = centroidOf(off);
+  m.c[1] = centroidOf(idle);
+  m.c[2] = centroidOf(active);
+  m.idle_amps = idle.mean[F_IRMS];
+  m.active_amps = active.mean[F_IRMS];
+  m.on_amps = off.mean[F_IRMS] + 0.4f * gap;
+  m.off_amps = off.mean[F_IRMS] + 0.25f * gap;
+  // Idle and working must be far apart seen from either side.
+  const float d1 = classDistance(asFeatures(m.c[2]), m.c[1]);
+  const float d2 = classDistance(asFeatures(m.c[1]), m.c[2]);
+  if (d1 < 12.0f || d2 < 12.0f) {
+    r.message = "idle and working look the same on both sensors: move the "
+                "accelerometer closer to the tool or spindle bearing";
+    return r;
+  }
+  m.valid = true;
+  r.ok = true;
+  return r;
+}
+
+// ---------- classifier with confidence ----------
+
+struct Classification {
+  State state;
+  float confidence;  // 0-100
+  float p[3];        // posterior of OFF, IDLE, ACTIVE
+};
+
+inline Classification classify(const Features& f, const FeatModel& m) {
+  Classification r = {State::OFF, 0, {1, 0, 0}};
+  if (!m.valid) return r;
+  float d[3], dmin = 1e30f;
+  int best = 0;
+  for (int i = 0; i < 3; i++) {
+    d[i] = classDistance(f, m.c[i]);
+    if (d[i] < dmin) { dmin = d[i]; best = i; }
+  }
+  float sum = 0;
+  for (int i = 0; i < 3; i++) { r.p[i] = expf(-(d[i] - dmin) / 2); sum += r.p[i]; }
+  for (int i = 0; i < 3; i++) r.p[i] /= sum;
+  // Confident = clearly one class AND close enough to it to be a normal member.
+  const float fit = expf(-fmaxf(0.0f, dmin - 7.8f) / 8.0f);
+  r.state = (State)best;
+  r.confidence = 100.0f * r.p[best] * fit;
+  return r;
+}
+
+// ---------- state engine: asymmetric hysteresis with backdated accounting ----------
+
+struct EngineConfig {
+  uint32_t active_entry_ms = 2000;    // into ACTIVE: quick
+  uint32_t idle_grace_ms = 30000;     // out of ACTIVE to IDLE: part swaps, tool changes
+  uint32_t off_entry_ms = 3000;       // into OFF
+  uint32_t on_entry_ms = 1000;        // OFF -> IDLE
+  uint32_t inrush_mask_ms = 3000;     // after OFF -> ON the current is not believed
+  float min_confidence = 15.0f;       // below this the window matches no calibrated condition: no vote
+};
+
+// Seconds and watt-seconds settled this tick, per State (OFF, IDLE, ACTIVE).
+struct Credit {
+  float s[3] = {0, 0, 0};
+  float ws[3] = {0, 0, 0};
+};
+
+// A change of state needs evidence that lasts (confirm time). While it is
+// being confirmed the seconds wait in a pending pot. If the change is
+// confirmed they are credited to what actually happened (backdated); if the
+// old state comes back they stay with the old state. So a 12 s part swap
+// stays inside ACTIVE, and when production really ends the full 30 s of grace
+// still ends up as IDLE: the totals do not carry the delay.
+class StateEngine {
+ public:
+  explicit StateEngine(const EngineConfig& c = EngineConfig()) : c_(c) {}
+  void configure(const EngineConfig& c) { c_ = c; }
+
+  // One call per Features (about once a second). dt_s since the previous call;
+  // watts = estimated power for this window.
+  Credit update(uint32_t now_ms, float dt_s, const Features& f, const FeatModel& m, float watts) {
+    Credit cr;
+    cls_ = classify(f, m);
+    raw_ = cls_.state;
+    if (!m.valid) return cr;
+    const bool on = on_ ? f.v[F_IRMS] >= m.off_amps : f.v[F_IRMS] >= m.on_amps;
+    if (!init_) {
+      init_ = true;
+      state_ = on ? (cls_.state == State::OFF ? State::IDLE : cls_.state) : State::OFF;
+    }
+    if (on && !on_ && have_prev_) {  // OFF -> ON: the surge is not state information
+      settle(cr, false);
+      state_ = State::IDLE;
+      mask_until_ = now_ms + c_.inrush_mask_ms;
+      inrush_peak_ = 0;
+    }
+    on_ = on;
+    have_prev_ = true;
+    if (!on) raw_ = State::OFF;
+    else if (raw_ == State::OFF) raw_ = State::IDLE;
+    masked_ = (int32_t)(mask_until_ - now_ms) > 0 && on;
+    if (masked_) {
+      raw_ = State::IDLE;  // spinning up
+      if (f.v[F_IRMS] > inrush_peak_) inrush_peak_ = f.v[F_IRMS];
+    } else if (on && cls_.confidence < c_.min_confidence) {
+      raw_ = state_;  // not sure: no vote
+      low_conf_s_ += dt_s;
+    } else {
+      low_conf_s_ = 0;
+    }
+
+    const int rs = (int)raw_;
+    watts_ = watts;
+    if (raw_ == state_) {
+      settle(cr, false);  // the attempt to leave failed: pending stays with state_
+      cr.s[(int)state_] += dt_s;
+      cr.ws[(int)state_] += watts * dt_s;
+      cand_ = -1;
+    } else {
+      if (rs != cand_) { cand_ = rs; cand_ms_ = 0; }
+      cand_ms_ += (uint32_t)(dt_s * 1000.0f + 0.5f);
+      pend_s_[rs] += dt_s;
+      pend_ws_[rs] += watts * dt_s;
+      if (cand_ms_ >= confirmMs(state_, raw_)) {
+        settle(cr, true);
+        state_ = raw_;
+        cand_ = -1;
+      }
+    }
+    return cr;
+  }
+
+  // Resolves what is still pending as if it had been confirmed (end of a test).
+  Credit flush() {
+    Credit cr;
+    settle(cr, true);
+    return cr;
+  }
+
+  State state() const { return state_; }          // reported state
+  State raw() const { return raw_; }              // this second's verdict
+  float confidence() const { return cls_.confidence; }
+  float activeScore() const { return cls_.p[2]; }  // 0..1, for the cycle counter
+  bool masked() const { return masked_; }         // inrush mask running
+  bool powered() const { return on_; }
+  float inrushPeak() const { return inrush_peak_; }
+  float lowConfidenceS() const { return low_conf_s_; }
+  float pendingS() const { return pend_s_[0] + pend_s_[1] + pend_s_[2]; }
+  void reset() { *this = StateEngine(c_); }
+
+ private:
+  uint32_t confirmMs(State from, State to) const {
+    if (to == State::ACTIVE) return c_.active_entry_ms;
+    if (to == State::OFF) return c_.off_entry_ms;
+    if (from == State::ACTIVE) return c_.idle_grace_ms;  // ACTIVE -> IDLE
+    return c_.on_entry_ms;                                 // OFF -> IDLE
+  }
+  // confirmed: pending seconds go to the states they were seen in; otherwise
+  // they stay with the state that held on.
+  void settle(Credit& cr, bool confirmed) {
+    for (int i = 0; i < 3; i++) {
+      const int to = confirmed ? i : (int)state_;
+      cr.s[to] += pend_s_[i];
+      cr.ws[to] += pend_ws_[i];
+      pend_s_[i] = pend_ws_[i] = 0;
+    }
+  }
+
+  EngineConfig c_;
+  Classification cls_ = {State::OFF, 0, {1, 0, 0}};
+  State state_ = State::OFF, raw_ = State::OFF;
+  bool init_ = false, on_ = false, have_prev_ = false, masked_ = false;
+  int cand_ = -1;
+  uint32_t cand_ms_ = 0, mask_until_ = 0;
+  float pend_s_[3] = {0, 0, 0}, pend_ws_[3] = {0, 0, 0};
+  float inrush_peak_ = 0, low_conf_s_ = 0, watts_ = 0;
+};
+
+
+// =====================================================================
+// Physical intelligence: attendance, fault matrix, wear
+// =====================================================================
+
+// ---------- micro-impacts: someone is working at the machine ----------
+//
+// A tool or fixture knock is a short, sharp, broadband burst (tens of ms). A
+// neighbour's press is a long, low-frequency ring through the floor, and the
+// machine's own spindle is a steady tone. The second difference of the signal
+// (a crude high-pass that favours sharp edges) keeps the knock and almost
+// removes both of the others: a 14 Hz floor ring shrinks 100-fold, a 58 Hz
+// spindle 5-fold. A burst must also be brief, and the window must not be
+// dominated by the low band.
+constexpr float IMPACT_MIN_MG = 40.0f;      // second-difference magnitude, mg
+constexpr float IMPACT_NOISE_RATIO = 4.5f;  // ...and 4.5x above the window's median
+constexpr float IMPACT_MAX_WIDTH_S = 0.030f;  // time above 30% of the peak
+
+struct ImpactResult { int count; float peak_mg; };
+
+inline ImpactResult detectImpacts(const float* const axes[3], int n, float sample_hz,
+                                  bool floor_shock) {
+  ImpactResult r = {0, 0};
+  if (n < 64 || n > BAND_FFT_N * 4 || sample_hz <= 0 || floor_shock) return r;
+  static float v[BAND_FFT_N * 4], tmp[BAND_FFT_N * 4];  // not reentrant: one caller
+  const int m = n - 2;
+  for (int i = 0; i < m; i++) {
+    float s2 = 0;
+    for (int a = 0; a < 3; a++) {
+      const float d = axes[a][i + 2] - 2 * axes[a][i + 1] + axes[a][i];
+      s2 += d * d;
+    }
+    v[i] = tmp[i] = sqrtf(s2);
+  }
+  std::nth_element(tmp, tmp + m / 2, tmp + m);
+  const float quiet = tmp[m / 2];
+  const float thr = fmaxf(IMPACT_MIN_MG, IMPACT_NOISE_RATIO * quiet);
+  const int gap = (int)(0.04f * sample_hz) + 1;  // a ring this long without a sample is over
+  const int max_width = (int)(IMPACT_MAX_WIDTH_S * sample_hz) + 1;
+  int i = 0;
+  while (i < m) {
+    if (v[i] < thr) { i++; continue; }
+    int end = i, last_hit = i;
+    float peak = v[i];
+    while (end < m && end - last_hit <= gap) {
+      if (v[end] >= thr) { last_hit = end; if (v[end] > peak) peak = v[end]; }
+      end++;
+    }
+    int width = 0;
+    for (int k = i; k < end; k++) if (v[k] >= 0.3f * peak) width++;
+    if (width <= max_width) {
+      r.count++;
+      if (peak > r.peak_mg) r.peak_mg = peak;
+    }
+    i = end;
+  }
+  return r;
+}
+
+// Turns impacts and the state into "who is at the machine?":
+//   SETUP      >= min_impacts knocks in the last window_ms while IDLE or OFF:
+//              an operator is changing tools, fixtures or material
+//   ABANDONED  powered and idle with no knock and no change for abandon_ms:
+//              nobody is there and it is burning power
+// ABANDONED time is backdated to the last sign of life when it is declared.
+enum class Attend : uint8_t { NONE = 0, SETUP = 1, ABANDONED = 2 };
+
+inline const char* attendName(Attend a) {
+  return a == Attend::SETUP ? "IDLE_SETUP" : a == Attend::ABANDONED ? "IDLE_ABANDONED" : "";
+}
+
+struct AttendConfig {
+  uint32_t window_ms = 120000;
+  int min_impacts = 3;
+  uint32_t abandon_ms = 600000;  // flatline > 10 min
+};
+
+struct AttendResult {
+  Attend kind = Attend::NONE;
+  float backfill_s = 0;  // extra ABANDONED seconds to credit once, at the moment it is declared
+};
+
+class AttendanceTracker {
+ public:
+  explicit AttendanceTracker(const AttendConfig& c = AttendConfig()) : c_(c) {}
+  void configure(const AttendConfig& c) { c_ = c; }
+
+  void addImpacts(uint32_t now_ms, int count) {
+    for (int i = 0; i < count; i++) {
+      stamp_[head_] = now_ms;
+      head_ = (head_ + 1) % N;
+      if (n_ < N) n_++;
+    }
+    if (count > 0) { quiet_since_ = now_ms; abandoned_ = false; }
+  }
+
+  // idle_like: the engine's raw verdict was IDLE with decent confidence.
+  AttendResult update(uint32_t now_ms, State state, bool idle_like) {
+    AttendResult r;
+    if (state == State::ACTIVE || state == State::FAULT || state == State::DETACHED || !idle_like) {
+      if (state != State::OFF) { quiet_since_ = now_ms; abandoned_ = false; }
+    }
+    int recent = 0;
+    for (int i = 0; i < n_; i++)
+      if (now_ms - stamp_[i] <= c_.window_ms) recent++;
+    if ((state == State::IDLE || state == State::OFF) && recent >= c_.min_impacts) {
+      quiet_since_ = now_ms;
+      abandoned_ = false;
+      r.kind = Attend::SETUP;
+      return r;
+    }
+    if (state == State::IDLE && idle_like && now_ms - quiet_since_ >= c_.abandon_ms) {
+      if (!abandoned_) { abandoned_ = true; r.backfill_s = c_.abandon_ms / 1000.0f; }
+      r.kind = Attend::ABANDONED;
+      return r;
+    }
+    if (state == State::OFF) { quiet_since_ = now_ms; abandoned_ = false; }
+    return r;
+  }
+  void reset() { *this = AttendanceTracker(c_); }
+
+ private:
+  static constexpr int N = 16;
+  AttendConfig c_;
+  uint32_t stamp_[N] = {};
+  int head_ = 0, n_ = 0;
+  uint32_t quiet_since_ = 0;
+  bool abandoned_ = false;
+};
+
+// ---------- tool / bearing wear: slow drift of current AND high-frequency vibration ----------
+//
+// Compares the last ~10 minutes of confirmed working with a slow baseline
+// (hours). Both current and vib_high must have drifted up, for 10 minutes in
+// a row, before it speaks: one alone is a different job on the machine.
+struct WearConfig {
+  float tau_fast_s = 600;
+  float tau_slow_s = 6 * 3600;
+  float learn_s = 1200;         // working time seen before judging
+  float amps_ratio = 1.15f;
+  float high_ratio = 1.25f;
+  float sustain_s = 600;
+};
+
+class WearTracker {
+ public:
+  explicit WearTracker(const WearConfig& c = WearConfig()) : c_(c) {}
+  void configure(const WearConfig& c) { c_ = c; }
+
+  // good = confirmed ACTIVE with decent confidence and not masked.
+  bool update(float dt_s, bool good, float i_rms, float vib_high) {
+    if (!good) return flag_;
+    if (!init_) { fa_ = ba_ = i_rms; fv_ = bv_ = vib_high; init_ = true; }
+    const float af = 1.0f - expf(-dt_s / c_.tau_fast_s);
+    fa_ += (i_rms - fa_) * af;
+    fv_ += (vib_high - fv_) * af;
+    seen_s_ += dt_s;
+    if (seen_s_ < c_.learn_s) { ba_ = fa_; bv_ = fv_; return flag_ = false; }
+    const bool drift = fa_ > ba_ * c_.amps_ratio && fv_ > bv_ * c_.high_ratio;
+    if (drift) {
+      drift_s_ += dt_s;
+    } else {
+      drift_s_ = drift_s_ > dt_s ? drift_s_ - dt_s : 0;
+      const float as = 1.0f - expf(-dt_s / c_.tau_slow_s);  // baseline moves only when healthy
+      ba_ += (fa_ - ba_) * as;
+      bv_ += (fv_ - bv_) * as;
+    }
+    flag_ = drift_s_ >= c_.sustain_s;
+    return flag_;
+  }
+  bool flag() const { return flag_; }
+  float baselineAmps() const { return ba_; }
+  float baselineHigh() const { return bv_; }
+  void reset() { *this = WearTracker(c_); }
+
+ private:
+  WearConfig c_;
+  bool init_ = false, flag_ = false;
+  float fa_ = 0, fv_ = 0, ba_ = 0, bv_ = 0, seen_s_ = 0, drift_s_ = 0;
+};
+
+// ---------- physics fault matrix ----------
+//
+// Cross-checks that one sensor alone cannot make. Flags are a bit mask; names
+// are shared with server/app.py FLAG_NAMES and sim/virtual_factory.py.
+enum FaultFlag : uint8_t {
+  FLT_MOTOR_STALL_JAM = 1,      // current spike with no vibration: rotor locked
+  FLT_GHOST_ACTIVE_DRY_RUN = 2, // working-level current without working vibration: air cutting
+  FLT_TOOL_BEARING_WEAR = 4,    // current and high-frequency vibration creeping up
+};
+
+inline const char* faultName(uint8_t bit) {
+  switch (bit) {
+    case FLT_MOTOR_STALL_JAM: return "MOTOR_STALL_JAM";
+    case FLT_GHOST_ACTIVE_DRY_RUN: return "GHOST_ACTIVE_DRY_RUN";
+    case FLT_TOOL_BEARING_WEAR: return "TOOL_BEARING_WEAR";
+    default: return "";
+  }
+}
+
+struct FaultConfig {
+  float stall_ratio = 1.5f;        // x the working current
+  float stall_vib_frac = 0.35f;    // vibration below this fraction of the idle level
+  uint32_t stall_ms = 2000;
+  float dry_amps_frac = 0.6f;      // current this far from idle toward working
+  float dry_vib_frac = 0.3f;       // vib_high this far from idle toward working or less
+  float dry_min_high_gap = 10.0f;  // mg between idle and working vib_high needed to judge
+  uint32_t dry_ms = 10000;
+  uint32_t clear_ms = 3000;
+};
+
+class FaultMatrix {
+ public:
+  explicit FaultMatrix(const FaultConfig& c = FaultConfig(), const WearConfig& w = WearConfig())
+      : c_(c), wear_(w) {}
+  void configure(const FaultConfig& c, const WearConfig& w) { c_ = c; wear_.configure(w); }
+
+  // Call once per Features. Returns the current flag mask.
+  // active_pct = posterior of ACTIVE, 0-100 (StateEngine::activeScore() * 100). Not the
+  // absolute confidence: a worn tool drifts away from the calibrated working centroid,
+  // so its confidence falls, but it is still far closer to ACTIVE than to IDLE or OFF.
+  uint8_t update(uint32_t dt_ms, State state, bool masked, float active_pct, const Features& f,
+                 const FeatModel& m) {
+    const float work = sqrtf(f.v[F_VMID] * f.v[F_VMID] + f.v[F_VHIGH] * f.v[F_VHIGH]);
+    const Centroid& off = m.c[0];
+    const Centroid& idle = m.c[1];
+    const Centroid& act = m.c[2];
+    const float off_work = sqrtf(off.mean[F_VMID] * off.mean[F_VMID] + off.mean[F_VHIGH] * off.mean[F_VHIGH]);
+    const float idle_work = sqrtf(idle.mean[F_VMID] * idle.mean[F_VMID] + idle.mean[F_VHIGH] * idle.mean[F_VHIGH]);
+    const bool live = m.valid && !masked && f.v[F_IRMS] >= m.on_amps;
+
+    const float top = fmaxf(m.active_amps, m.idle_amps);
+    const float quiet_level = off_work + fmaxf(10.0f, c_.stall_vib_frac * (idle_work - off_work));
+    const bool stall = live && f.v[F_IRMS] >= c_.stall_ratio * top && work <= quiet_level;
+    step(stall_, stall_on_ms_, stall_off_ms_, stall, dt_ms, c_.stall_ms);
+
+    const float hi_gap = act.mean[F_VHIGH] - idle.mean[F_VHIGH];
+    const float amps_gate = m.idle_amps + c_.dry_amps_frac * (m.active_amps - m.idle_amps);
+    const bool dry = live && !stall_ && hi_gap >= c_.dry_min_high_gap && m.active_amps > m.idle_amps &&
+                     f.v[F_IRMS] >= amps_gate && f.v[F_IRMS] <= c_.stall_ratio * top &&
+                     f.v[F_VHIGH] <= idle.mean[F_VHIGH] + c_.dry_vib_frac * hi_gap;
+    step(dry_, dry_on_ms_, dry_off_ms_, dry, dt_ms, c_.dry_ms);
+
+    const bool wear = wear_.update(dt_ms / 1000.0f, state == State::ACTIVE && !masked && active_pct >= 90.0f,
+                                   f.v[F_IRMS], f.v[F_VHIGH]);
+    return (stall_ ? FLT_MOTOR_STALL_JAM : 0) | (dry_ ? FLT_GHOST_ACTIVE_DRY_RUN : 0) |
+           (wear ? FLT_TOOL_BEARING_WEAR : 0);
+  }
+  uint8_t flags() const {
+    return (stall_ ? FLT_MOTOR_STALL_JAM : 0) | (dry_ ? FLT_GHOST_ACTIVE_DRY_RUN : 0) |
+           (wear_.flag() ? FLT_TOOL_BEARING_WEAR : 0);
+  }
+  const WearTracker& wear() const { return wear_; }
+  void reset() { *this = FaultMatrix(c_); }
+
+ private:
+  // Set after `need` ms of the condition, cleared after clear_ms without it.
+  void step(bool& flag, uint32_t& on_ms, uint32_t& off_ms, bool cond, uint32_t dt, uint32_t need) {
+    if (cond) { on_ms += dt; off_ms = 0; if (on_ms >= need) flag = true; }
+    else { off_ms += dt; on_ms = 0; if (off_ms >= c_.clear_ms) flag = false; }
+  }
+  FaultConfig c_;
+  WearTracker wear_;
+  bool stall_ = false, dry_ = false;
+  uint32_t stall_on_ms_ = 0, stall_off_ms_ = 0, dry_on_ms_ = 0, dry_off_ms_ = 0;
+};
+
+
+// ---------- vibration without current: the CT is not seeing the machine ----------
+//
+// Working-level vibration while the current says "off" for need_ms means the CT
+// is unplugged, off the wire or around live and neutral together. Floor shock
+// cannot cause this: it is gated out of the features before they get here.
+class CtMismatch {
+ public:
+  explicit CtMismatch(uint32_t need_ms = 60000, uint32_t hold_ms = 20000)
+      : need_ms_(need_ms), hold_ms_(hold_ms) {}
+
+  // work_mg = sqrt(vib_mid^2 + vib_high^2) of the current second.
+  bool update(uint32_t now_ms, bool powered, float work_mg, const FeatModel& m) {
+    const float off_w = sqrtf(m.c[0].mean[F_VMID] * m.c[0].mean[F_VMID] + m.c[0].mean[F_VHIGH] * m.c[0].mean[F_VHIGH]);
+    const float idle_w = sqrtf(m.c[1].mean[F_VMID] * m.c[1].mean[F_VMID] + m.c[1].mean[F_VHIGH] * m.c[1].mean[F_VHIGH]);
+    const float level = off_w + fmaxf(10.0f, 0.5f * (idle_w - off_w));
+    if (powered || !m.valid) { shaking_ = false; return false; }
+    if (work_mg >= level) {
+      if (!shaking_) since_ms_ = now_ms;
+      shaking_ = true;
+      last_ms_ = now_ms;
+    } else if (shaking_ && now_ms - last_ms_ > hold_ms_) {
+      shaking_ = false;
+    }
+    return shaking_ && now_ms - since_ms_ >= need_ms_;
+  }
+  void reset() { shaking_ = false; }
+
+ private:
+  uint32_t need_ms_, hold_ms_, since_ms_ = 0, last_ms_ = 0;
+  bool shaking_ = false;
+};
+
+
+// ---------- start-up forensics: what a motor start looked like ----------
+//
+// On every OFF -> ON edge, watches the 200 ms current windows (not the 1 s features,
+// which smear a 2 s surge) and records two numbers:
+//   inrush_peak_a   the highest RMS window of the start
+//   ramp_duration_ms  time from the first powered window until the current is back
+//                     within settle_ratio of its running level for two windows in a row
+// A start that has not settled after timeout_ms is closed with ramp = timeout and
+// timed_out = true (a locked rotor, a failing start capacitor or a drive in current limit).
+// Resolution is one round, about 0.5 s.
+struct StartupConfig {
+  float settle_ratio = 1.15f;
+  uint32_t timeout_ms = 15000;
+  float min_peak_ratio = 1.2f;  // below this the "start" was a soft start: still recorded
+};
+
+class StartupForensics {
+ public:
+  explicit StartupForensics(const StartupConfig& c = StartupConfig()) : c_(c) {}
+  void configure(const StartupConfig& c) { c_ = c; }
+
+  // amps: RMS of the latest 200 ms window. run_amps: the machine's calibrated idle
+  // current (what the start settles to). on_amps/off_amps: powered thresholds.
+  // Returns true on the update that closes a start.
+  bool update(uint32_t now_ms, float amps, float run_amps, float on_amps, float off_amps) {
+    const bool on = on_ ? amps >= off_amps : amps >= on_amps;
+    bool done = false;
+    if (on && !on_ && have_prev_) {  // OFF -> ON
+      capturing_ = true;
+      t0_ = now_ms;
+      peak_ = 0;
+      calm_ = 0;
+    }
+    if (!on && capturing_) capturing_ = false;  // gave up: it switched off again
+    on_ = on;
+    have_prev_ = true;
+    if (!capturing_) return false;
+    if (amps > peak_) peak_ = amps;
+    if (amps <= run_amps * c_.settle_ratio) calm_++; else calm_ = 0;
+    if (calm_ == 1) calm_start_ = now_ms;
+    if (calm_ >= 2) {
+      last_peak_ = peak_;
+      last_ramp_ms_ = calm_start_ - t0_;
+      last_timed_out_ = false;
+      done = true;
+    } else if (now_ms - t0_ >= c_.timeout_ms) {
+      last_peak_ = peak_;
+      last_ramp_ms_ = c_.timeout_ms;
+      last_timed_out_ = true;
+      done = true;
+    }
+    if (done) { capturing_ = false; starts_++; }
+    return done;
+  }
+  uint32_t starts() const { return starts_; }          // completed starts since boot
+  float lastPeakA() const { return last_peak_; }
+  uint32_t lastRampMs() const { return last_ramp_ms_; }
+  bool lastTimedOut() const { return last_timed_out_; }
+  bool capturing() const { return capturing_; }
+  void reset() { *this = StartupForensics(c_); }
+
+ private:
+  StartupConfig c_;
+  bool on_ = false, have_prev_ = false, capturing_ = false, last_timed_out_ = false;
+  int calm_ = 0;
+  uint32_t t0_ = 0, calm_start_ = 0, last_ramp_ms_ = 0, starts_ = 0;
+  float peak_ = 0, last_peak_ = 0;
+};
+
+// ---------- SHA-256 and HMAC-SHA256 ----------
+//
+// Signs telemetry so the server can tell a real monitor from anything else on
+// the network, and so the API key never has to cross the wire.
+class Sha256 {
+ public:
+  Sha256() { reset(); }
+  void reset() {
+    static const uint32_t init[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                                     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    memcpy(h_, init, sizeof(h_));
+    total_ = 0;
+    fill_ = 0;
+  }
+  void update(const uint8_t* d, size_t n) {
+    total_ += n;
+    while (n) {
+      const size_t take = n < 64 - fill_ ? n : 64 - fill_;
+      memcpy(buf_ + fill_, d, take);
+      fill_ += take; d += take; n -= take;
+      if (fill_ == 64) { block(buf_); fill_ = 0; }
+    }
+  }
+  void finish(uint8_t out[32]) {
+    const uint64_t bits = total_ * 8;
+    const uint8_t one = 0x80, zero = 0;
+    update(&one, 1);
+    while (fill_ != 56) update(&zero, 1);
+    uint8_t len[8];
+    for (int i = 0; i < 8; i++) len[i] = (uint8_t)(bits >> (56 - 8 * i));
+    update(len, 8);
+    for (int i = 0; i < 8; i++) {
+      out[4 * i] = h_[i] >> 24; out[4 * i + 1] = h_[i] >> 16;
+      out[4 * i + 2] = h_[i] >> 8; out[4 * i + 3] = h_[i];
+    }
+  }
+
+ private:
+  static uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+  void block(const uint8_t* p) {
+    static const uint32_t K[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2};
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+      w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 |
+             (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+    for (int i = 16; i < 64; i++) {
+      const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4], f = h_[5], g = h_[6], h = h_[7];
+    for (int i = 0; i < 64; i++) {
+      const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const uint32_t ch = (e & f) ^ (~e & g);
+      const uint32_t t1 = h + S1 + ch + K[i] + w[i];
+      const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+      const uint32_t t2 = S0 + mj;
+      h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    }
+    h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d;
+    h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += h;
+  }
+  uint32_t h_[8];
+  uint8_t buf_[64];
+  uint64_t total_;
+  size_t fill_;
+};
+
+inline void hmacSha256(const uint8_t* key, size_t key_len, const uint8_t* msg, size_t msg_len,
+                       uint8_t out[32]) {
+  uint8_t k[64] = {};
+  if (key_len > 64) {
+    Sha256 s;
+    s.update(key, key_len);
+    s.finish(k);  // 32 bytes, the rest stays zero
+  } else if (key_len) {
+    memcpy(k, key, key_len);
+  }
+  uint8_t pad[64], inner[32];
+  for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36;
+  Sha256 s;
+  s.update(pad, 64);
+  s.update(msg, msg_len);
+  s.finish(inner);
+  for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c;
+  s.reset();
+  s.update(pad, 64);
+  s.update(inner, 32);
+  s.finish(out);
+}
+
+// Lower-case hex, NUL terminated: out needs 65 bytes.
+inline void hmacSha256Hex(const char* key, const uint8_t* msg, size_t msg_len, char out[65]) {
+  uint8_t mac[32];
+  hmacSha256((const uint8_t*)key, strlen(key), msg, msg_len, mac);
+  static const char hex[] = "0123456789abcdef";
+  for (int i = 0; i < 32; i++) { out[2 * i] = hex[mac[i] >> 4]; out[2 * i + 1] = hex[mac[i] & 15]; }
+  out[64] = 0;
 }
 
 }  // namespace mon

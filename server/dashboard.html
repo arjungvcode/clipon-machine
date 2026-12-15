@@ -50,10 +50,15 @@ details summary{cursor:pointer;color:var(--dim);font-size:12px}
     <div class="kpi"><b id="k-idle">–</b><span>idle now</span></div>
     <div class="kpi"><b id="k-cost">–</b><span>idle cost this shift</span></div>
     <div class="kpi"><b id="k-off">–</b><span>offline</span></div>
+    <div class="kpi"><b id="k-oee">–</b><span>plant OEE today</span></div>
+    <div class="kpi"><b id="k-kwh">–</b><span id="k-kwh-l">energy today</span></div>
   </div>
   <div class="row">
     <a href="/api/export.csv?kind=events&days=7">Idle events CSV</a>
     <a href="/api/export.csv?kind=readings&days=7">Readings CSV</a>
+    <a href="/tv">TV board</a>
+    <a href="/labels">QR labels</a>
+    <a href="/api/backup.db">Backup</a>
   </div>
 </header>
 <main id="cards"></main>
@@ -116,6 +121,14 @@ function card(m,reasons){
   if(m.state==='FAULT')notes.appendChild(el('div','Sensor fault: check the accelerometer cable and CT plug.','note bad'));
   if(m.anomaly)notes.appendChild(el('div','Idle vibration well above its healthy baseline.','note warn'));
   if(m.wear)notes.appendChild(el('div','Maintenance watch: '+m.wear+'.','note warn'));
+  const FLAGTXT={MOTOR_STALL_JAM:'Motor stall / jam: high current, nothing vibrating. Switch off and check.',GHOST_ACTIVE_DRY_RUN:'Dry run: working current but no cutting vibration.',TOOL_BEARING_WEAR:'Tool / bearing wear: current and high-frequency vibration drifting up.'};
+  for(const f of m.flags||[])notes.appendChild(el('div',FLAGTXT[f]||f,f==='MOTOR_STALL_JAM'?'note bad':'note warn'));
+  if(m.idle_sub==='IDLE_SETUP')notes.appendChild(el('div','Idle, but someone is working at the machine (setup / changeover).','note info'));
+  if(m.idle_sub==='IDLE_ABANDONED')notes.appendChild(el('div','Idle and unattended: no knocks or changes for 10+ min.','note warn'));
+  if(m.state!=='OFFLINE'&&m.conf>0&&m.conf<30)notes.appendChild(el('div',`Low classifier confidence (${Math.round(m.conf)}%): new speed or load? Recalibrate.`,'note info'));
+  if(m.last_start)notes.appendChild(el('div',`Last start: peak ${m.last_start.peak_a.toFixed(1)} A, settled in ${(m.last_start.ramp_ms/1000).toFixed(1)} s`+(m.last_start.timed_out?' (never settled)':''),m.last_start.timed_out?'note warn':'note info'));
+  if(m.cycles>0)notes.appendChild(el('div',`${m.cycles} parts this shift`+(m.last_cycle_s>0?`, last cycle ${m.last_cycle_s} s`:''),'note info'));
+  if(m.health&&m.health.reset_reason&&m.health.reset_reason!=='POWERON'&&m.health.uptime_s<600)notes.appendChild(el('div','Restarted recently: '+m.health.reset_reason+'.','note info'));
   if(m.snoozed_min>0)notes.appendChild(el('div',`Idle alerts snoozed for ${m.snoozed_min} min.`,'note info'));
   const ir=q('.idle-row');
   if(m.open_idle){
@@ -146,6 +159,15 @@ async function refresh(){
     document.getElementById('k-cost').textContent=fmtMoney(f.machines.reduce((a,m)=>a+(m.totals&&m.in_shift?m.totals.idle_cost:0),0));
   }catch(e){console.error(e)}
 }
+async function energy(){
+  try{
+    const d=await (await fetch('/api/oee')).json();
+    document.getElementById('k-oee').textContent=d.plant_oee==null?'–':Math.round(100*d.plant_oee)+'%';
+    const e=d.energy;
+    document.getElementById('k-kwh').textContent=e.kwh_total.toFixed(1)+' kWh';
+    document.getElementById('k-kwh-l').textContent=`energy today, ${Math.round(100*e.idle_share)}% idle (${fmtMoney(e.cost_idle)})`;
+  }catch(err){console.error(err)}
+}
 async function pareto(){
   try{
     const p=await (await fetch('/api/pareto?days=7')).json();
@@ -161,6 +183,6 @@ async function pareto(){
     if(!box.children.length)box.appendChild(el('p','No idle events yet.','dev'));
   }catch(e){console.error(e)}
 }
-refresh();pareto();setInterval(refresh,5000);setInterval(pareto,60000);
+refresh();pareto();energy();setInterval(refresh,5000);setInterval(pareto,60000);setInterval(energy,15000);
 </script>
 </body></html>

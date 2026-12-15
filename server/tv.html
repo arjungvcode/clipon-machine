@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shop floor board</title>
+<style>
+:root{--bg:#0b0f14;--card:#151b23;--line:#2a3441;--text:#f2f5f8;--mute:#9aa7b5;
+--active:#2ecc71;--idle:#f1c40f;--off:#7f8c9a;--bad:#ff5a4f;--offline:#b07cff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:clamp(14px,1.4vw,22px)/1.3 system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:1.2em 2.4em;align-items:baseline;padding:1em 1.4em;border-bottom:1px solid var(--line)}
+header h1{font-size:1.4em;margin:0 auto 0 0}
+.kpi{display:flex;flex-direction:column}.kpi b{font-size:2em;font-variant-numeric:tabular-nums}.kpi span{color:var(--mute);font-size:.8em}
+main{display:grid;grid-template-columns:repeat(auto-fill,minmax(17em,1fr));gap:1em;padding:1.2em 1.4em}
+.tile{background:var(--card);border:1px solid var(--line);border-left:.55em solid var(--off);border-radius:.5em;padding:.9em 1em}
+.tile.ACTIVE{border-left-color:var(--active)}.tile.IDLE{border-left-color:var(--idle)}
+.tile.FAULT,.tile.DETACHED{border-left-color:var(--bad)}.tile.OFFLINE{border-left-color:var(--offline)}
+.tile.alarm{outline:2px solid var(--bad)}
+.name{font-size:1.25em;font-weight:700}
+.state{display:inline-block;margin:.3em 0;padding:.1em .6em;border-radius:99px;font-weight:800;letter-spacing:.04em;color:#0b0f14;background:var(--off)}
+.ACTIVE .state{background:var(--active)}.IDLE .state{background:var(--idle)}
+.FAULT .state,.DETACHED .state{background:var(--bad)}.OFFLINE .state{background:var(--offline)}
+.row{display:flex;justify-content:space-between;color:var(--mute)}.row b{color:var(--text);font-variant-numeric:tabular-nums}
+.note{margin-top:.5em;color:#ffb3ad;font-weight:600}
+.empty{padding:2em;color:var(--mute)}
+@media (prefers-reduced-motion:no-preference){.tile.alarm{animation:pulse 1.6s ease-in-out infinite}
+@keyframes pulse{50%{outline-color:transparent}}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Shop floor</h1>
+  <div class="kpi"><b id="oee">–</b><span>Plant OEE today</span></div>
+  <div class="kpi"><b id="cost">–</b><span>Idle cost today</span></div>
+  <div class="kpi"><b id="kw">–</b><span>Power now</span></div>
+  <div class="kpi"><b id="att">0</b><span>Need attention</span></div>
+  <div class="kpi"><b id="clock">–</b><span id="stamp">connecting</span></div>
+</header>
+<main id="grid"><div class="empty">Waiting for data…</div></main>
+<script>
+'use strict';
+const token=new URLSearchParams(location.search).get('token');
+const url='/api/tv'+(token?'?token='+encodeURIComponent(token):'');
+const grid=document.getElementById('grid');
+const $=id=>document.getElementById(id);
+const FLAGS={MOTOR_STALL_JAM:'Motor stall / jam',GHOST_ACTIVE_DRY_RUN:'Dry run',TOOL_BEARING_WEAR:'Tool / bearing wear'};
+function el(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e}
+function row(label,value){const r=el('div',null,'row');r.append(el('span',label),el('b',value));return r}
+function mins(s){return s>=3600?(s/3600).toFixed(1)+' h':Math.round(s/60)+' min'}
+async function tick(){
+  try{
+    const res=await fetch(url,{cache:'no-store'});
+    if(!res.ok)throw new Error(res.status);
+    const d=await res.json();
+    const cur=d.currency;
+    $('oee').textContent=d.plant_oee==null?'–':Math.round(100*d.plant_oee)+'%';
+    $('cost').textContent=cur+Math.round(d.idle_cost).toLocaleString();
+    $('kw').textContent=d.kw_now?d.kw_now.toFixed(1)+' kW':'–';
+    $('att').textContent=d.attention;
+    $('clock').textContent=new Date(d.now*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+    $('stamp').textContent='updated';
+    grid.replaceChildren();
+    if(!d.machines.length)grid.append(el('div','No machines have reported yet.','empty'));
+    for(const m of d.machines){
+      const t=el('section',null,'tile '+m.state+(m.alarm?' alarm':''));
+      t.append(el('div',m.name,'name'),el('span',m.state,'state'));
+      t.append(row('OEE',m.oee==null?'–':Math.round(100*m.oee)+'%'),row('Parts',m.parts));
+      if(m.kw!=null)t.append(row('Power',m.kw.toFixed(1)+' kW'));
+      if(m.state==='IDLE'&&m.idle_s>0)t.append(row('Idle',mins(m.idle_s)+(m.reason?' · '+m.reason:'')));
+      if(m.idle_sub==='IDLE_SETUP')t.append(el('div','Setup in progress','note'));
+      if(m.idle_sub==='IDLE_ABANDONED')t.append(el('div','Idle, nobody at the machine','note'));
+      if(m.level>=2&&!m.reason)t.append(el('div','Escalated: needs a reason','note'));
+      for(const f of m.flags)t.append(el('div',FLAGS[f]||f,'note'));
+      grid.append(t);
+    }
+  }catch(e){$('stamp').textContent='no connection'}
+}
+tick();setInterval(tick,5000);
+</script>
+</body>
+</html>

@@ -39,4 +39,11 @@ bool bootPressed();
 void led(bool on);
 int wifiRssi();  // 0 when not connected
 
+// ---- device health and OTA safety ----
+uint32_t freeHeap();
+const char* resetReason();     // "POWERON", "SW", "PANIC", "TASK_WDT", "BROWNOUT", ...
+bool otaPendingVerify();       // true while a freshly flashed image is on trial
+void otaMarkValid();           // cancels the rollback: call only once the unit is proven good
+[[noreturn]] void otaRollback();  // marks the image bad and reboots into the previous one
+
 }  // namespace hal

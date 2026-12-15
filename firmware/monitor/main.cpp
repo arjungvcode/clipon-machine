@@ -19,12 +19,12 @@ static Settings settings;
 
 // ---------- calibration (NVS namespace "cal") ----------
 struct Calibration {
-  uint32_t version = 2;
+  uint32_t version = 4;  // 4: feature centroids (was thresholds)
   bool calibrated = false;
-  Thresholds th;
+  FeatModel model;
   float gravity[3] = {0, 0, 0};
   float baseline[BANDS] = {0, 0, 0, 0};
-  CalStats off, idle, active;
+  FeatureStats off, idle, active;  // steps recorded so far
 };
 static Calibration cal;
 static Preferences calPrefs;
@@ -34,7 +34,7 @@ static void loadCal() {
   Calibration c;
   if (calPrefs.getBytesLength("cal") == sizeof(c)) {
     calPrefs.getBytes("cal", &c, sizeof(c));
-    if (c.version == 2) cal = c;
+    if (c.version == 4) cal = c;
   }
 }
 
@@ -77,13 +77,13 @@ void postCommand(const char* cmd) {
 // ---------- sensing ----------
 constexpr int CT_SAMPLES = 800;  // 200 ms at 4 kHz: 10 cycles at 50 Hz, 12 at 60 Hz
 static uint16_t ctBuf[CT_SAMPLES];
-static float ax[FFT_N], ay[FFT_N], az[FFT_N];
-static float fftRe[FFT_N], fftIm[FFT_N], powerBuf[FFT_N / 2];
+static float ax[BAND_FFT_N], ay[BAND_FFT_N], az[BAND_FFT_N];  // 256 samples: 320 ms at 800 Hz
 static hal::AccelInfo accel;
 
 struct Vibration {
   bool ok, stuck, overrun;
-  Spectrum spec;
+  VibBands bands;      // low / mid / high with floor-shock gating, plus the anomaly bands
+  ImpactResult knocks; // tool and fixture knocks in this window
   float gravity[3];
 };
 
@@ -93,39 +93,63 @@ static Vibration captureVibration() {
     accel = hal::accelProbe();  // try again: cable may have been plugged in
     if (accel.sample_hz <= 0) return v;
   }
-  if (!hal::accelRead(ax, ay, az, FFT_N, v.overrun)) {
+  if (!hal::accelRead(ax, ay, az, BAND_FFT_N, v.overrun)) {
     accel.sample_hz = 0;  // re-probe next time
     return v;
   }
   bool varied = false;
-  for (int i = 1; i < FFT_N && !varied; i++)
+  for (int i = 1; i < BAND_FFT_N && !varied; i++)
     varied = ax[i] != ax[0] || ay[i] != ay[0] || az[i] != az[0];
   v.stuck = !varied;
-  float* axes[3] = {ax, ay, az};
-  memset(powerBuf, 0, sizeof(powerBuf));
+  const float* axes[3] = {ax, ay, az};
   for (int a = 0; a < 3; a++) {
     double sum = 0;
-    for (int i = 0; i < FFT_N; i++) sum += axes[a][i];
-    v.gravity[a] = sum / FFT_N;
-    addAxisPower(axes[a], fftRe, fftIm, powerBuf);
+    for (int i = 0; i < BAND_FFT_N; i++) sum += axes[a][i];
+    v.gravity[a] = sum / BAND_FFT_N;
   }
-  v.spec = summarise(powerBuf, accel.sample_hz);
+  v.bands = analyzeBands(axes, BAND_FFT_N, accel.sample_hz);
+  v.knocks = detectImpacts(axes, BAND_FFT_N, accel.sample_hz, v.bands.shock);
   v.ok = !v.stuck;
   return v;
 }
 
 // ---------- state ----------
-static StateDetector detector(ACTIVE_HOLD_MS, MISMATCH_MS);
+static StateEngine engine;
+static FeatureAggregator features;
+static AttendanceTracker attendance;
+static FaultMatrix faults;
+static CtMismatch ctMismatch;  // vibration with no current: the CT is not on the machine
+static bool ctFault = false;
+static StateDetector legacy(ACTIVE_HOLD_MS, MISMATCH_MS);  // only until the unit is calibrated
 static InrushFilter inrush(INRUSH_SETTLE_MS);
 static DetachDetector detach(MAX_TILT_DEG, MAX_TILT_DEG - 5);
 static AnomalyDetector anomaly(ANOMALY_RATIO, ANOMALY_WINDOWS);
 static CalSession calRun;
+static CycleCounter cycles;
+static StartupForensics startup;
+static uint32_t cyclesAtReport = 0;
+static float bandSum[3] = {0, 0, 0};
+static int bandN = 0;
 static Record acc = {};
 static float activeAmpsSum = 0, activeMgSum = 0;
 static int activeN = 0;
-static uint32_t lastMs, lastReportMs, seqNo = 0;
+static uint8_t flagsSeen = 0, lastAttend = 0;
+static uint32_t lastMs, lastTickMs, lastReportMs, seqNo = 0;
+static bool wasFaulted = false;
 static char calMessage[96] = "not calibrated";
 static uint8_t calDone = 0;  // bit per finished step in this session
+
+static void configureEngine() {
+  EngineConfig ec;
+  ec.active_entry_ms = ACTIVE_ENTRY_MS;
+  ec.idle_grace_ms = settings.idleGraceS * 1000UL;
+  ec.off_entry_ms = OFF_ENTRY_MS;
+  ec.inrush_mask_ms = INRUSH_SETTLE_MS;
+  engine.configure(ec);
+  AttendConfig ac;
+  ac.abandon_ms = ABANDON_MS;
+  attendance.configure(ac);
+}
 
 static void setCalMessage(const char* m) {
   strlcpy(calMessage, m, sizeof(calMessage));
@@ -142,37 +166,45 @@ static void startCalStep(CalStep step) {
 
 static void finishCalStep() {
   const CalStep step = calRun.step();
-  const CalStats& st = calRun.stats();
+  const CalStats st = calRun.stats();
+  const FeatureStats fs = calRun.features();
   calRun.stop();
-  if (st.n < CAL_MIN_SAMPLES) {
+  if (st.n < CAL_MIN_SAMPLES || fs.n < CAL_MIN_SAMPLES) {
     setCalMessage("step failed: too few good readings (sensor fault or machine starting up)");
     return;
   }
   if (step == CalStep::OFF) {
-    cal.off = st;
+    cal.off = fs;
     memcpy(cal.gravity, st.g, sizeof(cal.gravity));  // mounted orientation
     calDone |= 1;
   } else if (step == CalStep::IDLE) {
-    cal.idle = st;
+    cal.idle = fs;
     memcpy(cal.baseline, st.bands, sizeof(cal.baseline));  // healthy idle spectrum
     calDone |= 2;
   } else {
-    cal.active = st;
+    cal.active = fs;
     calDone |= 4;
   }
   char m[96];
-  snprintf(m, sizeof(m), "%s done: %.2f A, %.0f mg", calStepName(step), st.amps, st.mg);
+  snprintf(m, sizeof(m), "%s done: %.2f A, %.0f mg work vibration", calStepName(step), st.amps, st.mg);
   setCalMessage(m);
   if (calDone == 7) {
-    const CalResult r = computeThresholds(cal.off, cal.idle, cal.active);
+    const ModelResult r = buildModel(cal.off, cal.idle, cal.active);
     if (r.ok) {
-      cal.th = r.th;
+      cal.model = r.model;
       cal.calibrated = true;
       saveCal();
       detach.reset();
       anomaly.reset();
-      snprintf(m, sizeof(m), "saved: on %.2f A, work %.0f mg%s", r.th.off_amps, r.th.work_mg,
-               (r.warnings & CAL_USES_CURRENT) ? " (using current)" : "");
+      engine.reset();
+      configureEngine();
+      attendance.reset();
+      startup.reset();
+      faults.reset();
+      ctMismatch.reset();
+      ctFault = false;
+      snprintf(m, sizeof(m), "saved: on at %.2f A, idle %.1f A, working %.1f A", r.model.on_amps,
+               r.model.idle_amps, r.model.active_amps);
       setCalMessage(m);
     } else {
       setCalMessage(r.message);
@@ -246,7 +278,7 @@ static void handleSerial() {
     if (err.length()) Serial.println(err);
     else {
       saveSettings(settings);
-      Serial.println("Saved. CT and supply values apply now; network values after 'reset'.");
+      Serial.println("Saved. CT and supply values apply now; network, signing and cycle values after 'reset'.");
     }
   } else if (cmd == "show") Serial.println(settingsSummary(settings));
   else if (cmd == "setup") {
@@ -262,7 +294,8 @@ static void handleSerial() {
     Serial.println("Commands: diag | i2c | cal off|idle|active|abort|clear | wifi [reset] |\n"
                    "          show | set <key> <value> | setup | reset\n"
                    "Settings: ct current|voltage, turns, burden, apv, noise, phases, volts,\n"
-                   "          pfidle, pfactive, device, server, apikey, admin, ssid, pass");
+                   "          pfidle, pfactive, device, server (url or auto), apikey, admin, ssid, pass,\n"
+                   "          sign on|off, cycsrc current|vibration, cycmin ms, cycdeb ms, cycspan");
   }
 }
 
@@ -305,6 +338,11 @@ void setup() {
   calPrefs.begin("cal", false);
   loadCal();
   if (cal.calibrated) strlcpy(calMessage, "calibrated", sizeof(calMessage));
+  CycleConfig cc;
+  cc.min_cycle_ms = settings.cycMinMs;
+  cc.debounce_ms = settings.cycDebounceMs;
+  cc.min_span = settings.cycMinSpan;
+  cycles.configure(cc);
   accel = hal::accelProbe();
   Serial.println(settingsSummary(settings));
   Serial.printf("Accelerometer: %s at 0x%02X, %.0f Hz\n", hal::accelName(accel.type), accel.addr,
@@ -314,7 +352,8 @@ void setup() {
   hal::watchdogBegin(WDT_TIMEOUT_S);
   hal::watchdogAddThisTask();
   net::start(settings);
-  lastMs = lastReportMs = millis();
+  lastMs = lastTickMs = lastReportMs = millis();
+  configureEngine();
 }
 
 // ---------- loop ----------
@@ -334,56 +373,115 @@ void loop() {
 
   // Current: 200 ms window, own mean removed
   hal::sampleCt(ctBuf, CT_SAMPLES, 250);
-  const CurrentReading cur =
-      rmsCurrent(ctBuf, CT_SAMPLES, settings.ampsPerVolt(), settings.noiseAmps, ADC_LO_MV, ADC_HI_MV);
-  const bool ctOk = fabsf(cur.mean_mv - BIAS_NOMINAL_MV) < 300;
-  const Thresholds& th = cal.th;
-  const bool settling = inrush.update(millis(), cur.amps, th.off_amps);
+  const CtWindow ct =
+      ctWindow(ctBuf, CT_SAMPLES, settings.ampsPerVolt(), settings.noiseAmps, ADC_LO_MV, ADC_HI_MV);
+  const bool ctOk = fabsf(ct.mean_mv - BIAS_NOMINAL_MV) < 300;
+  const bool settling = inrush.update(millis(), ct.amps, 0.8f);  // calibration and legacy path
 
   hal::watchdogFeed();
-  const Vibration vib = captureVibration();
+  const Vibration vib = captureVibration();  // 256 samples, about 320 ms
   const uint32_t now = millis();
+  const float dt = (now - lastMs) / 1000.0f;
+  lastMs = now;
+  const bool sensorsOk = vib.ok && ctOk;
+  const float workMg = vib.bands.gated_mg;
+  const bool useEngine = cal.calibrated && cal.model.valid;
 
   bool detached = false;
   if (cal.calibrated && vib.ok) detached = detach.update(vib.gravity, cal.gravity);
+  if (vib.ok) attendance.addImpacts(now, vib.knocks.count);
+
+  auto credit = [&](const Credit& c) {
+    acc.off_s += c.s[0];
+    acc.idle_s += c.s[1];
+    acc.active_s += c.s[2];
+    acc.idle_wh += c.ws[1] / 3600;
+    acc.active_wh += c.ws[2] / 3600;
+  };
+
+  // One Features per second, only from trusted windows.
+  const bool tick = (!detached && sensorsOk) ? features.add(now, ct, vib.bands) : false;
+  if (useEngine && !detached && sensorsOk)  // every 200 ms window: the 1 s features smear a 2 s surge
+    startup.update(now, ct.amps, cal.model.idle_amps, cal.model.on_amps, cal.model.off_amps);
+
   State state;
-  if (detached) {
-    state = State::DETACHED;
-    detector.reset();
+  if (detached || !sensorsOk) {
+    // Not trusted: settle what the engine was still weighing, then count the gap as such.
+    if (useEngine && !wasFaulted) credit(engine.flush());
+    wasFaulted = true;
+    state = detached ? State::DETACHED : State::FAULT;
+    ctMismatch.reset();
+    ctFault = false;
+    (detached ? acc.detached_s : acc.fault_s) += dt;
+    cycles.update(now, 0, false);
+    legacy.reset();
+  } else if (!useEngine) {
+    // Not calibrated yet: the simple rule, so the unit is usable on day one.
+    wasFaulted = false;
+    state = legacy.update(now, ct.amps, workMg, true, Thresholds(), !settling);
+    switch (state) {
+      case State::OFF: acc.off_s += dt; break;
+      case State::IDLE:
+        acc.idle_s += dt;
+        acc.idle_wh += estimateWatts(ct.amps, settings.volts, settings.phases, settings.pfIdle) * dt / 3600;
+        break;
+      case State::ACTIVE:
+        acc.active_s += dt;
+        acc.active_wh += estimateWatts(ct.amps, settings.volts, settings.phases, settings.pfActive) * dt / 3600;
+        break;
+      default: acc.fault_s += dt;
+    }
   } else {
-    state = detector.update(now, cur.amps, vib.spec.total_mg, vib.ok && ctOk, th, !settling);
+    wasFaulted = false;
+    if (tick) {
+      const Features& f = features.get();
+      const float tdt = (now - lastTickMs) / 1000.0f;
+      lastTickMs = now;
+      const Classification c0 = classify(f, cal.model);
+      const float watts = estimateWatts(f.v[F_IRMS], settings.volts, settings.phases,
+                                        c0.state == State::ACTIVE ? settings.pfActive : settings.pfIdle);
+      Credit cr = engine.update(now, tdt, f, cal.model, watts);
+      const float work = sqrtf(f.v[F_VMID] * f.v[F_VMID] + f.v[F_VHIGH] * f.v[F_VHIGH]);
+      ctFault = ctMismatch.update(now, engine.powered(), work, cal.model);
+      if (ctFault) {  // working vibration for a minute with no current: sensor fault, not "off"
+        acc.fault_s += cr.s[0];
+        cr.s[0] = cr.ws[0] = 0;
+      }
+      credit(cr);
+      if (engine.state() == State::ACTIVE && !engine.masked()) {
+        activeAmpsSum += f.v[F_IRMS];
+        activeMgSum += work;
+        activeN++;
+      }
+      flagsSeen |= faults.update((uint32_t)(tdt * 1000), engine.state(), engine.masked(),
+                                 100.0f * engine.activeScore(), f, cal.model);
+      const float env = settings.cycSource == 0 ? engine.activeScore()
+                        : settings.cycSource == 1 ? f.v[F_IRMS] : work;
+      cycles.update(now, env, engine.powered() && !engine.masked());
+      const AttendResult ar = attendance.update(
+          now, engine.state(), engine.raw() == State::IDLE && engine.confidence() >= 60);
+      lastAttend = (uint8_t)ar.kind;
+      if (ar.kind == Attend::SETUP) acc.setup_s += tdt;
+      if (ar.kind == Attend::ABANDONED) acc.abandoned_s += tdt + ar.backfill_s;
+    }
+    state = ctFault ? State::FAULT : engine.state();
   }
 
   // Anomaly is judged only while idle, so cutting noise does not confuse it.
-  if (state == State::IDLE && !settling && vib.spec.total_mg < th.work_mg)
-    anomaly.update(vib.spec, cal.baseline);
+  if (useEngine && state == State::IDLE && engine.raw() == State::IDLE && !engine.masked() && !vib.bands.shock)
+    anomaly.update(vib.bands.fine, cal.baseline);
 
   if (calRun.running()) {
-    calRun.add(now, vib.ok && ctOk && !settling, cur.amps, vib.spec.total_mg, vib.gravity,
-               vib.spec.band_mg);
+    const bool valid = sensorsOk && !settling;
+    calRun.add(now, valid, ct.amps, workMg, vib.gravity, vib.bands.fine.band_mg);
+    if (tick && valid) calRun.addFeatures(now, true, features.get());
     if (calRun.finished(now)) finishCalStep();
   }
-
-  // Accumulate the report
-  const float dt = (now - lastMs) / 1000.0f;
-  lastMs = now;
-  switch (state) {
-    case State::OFF: acc.off_s += dt; break;
-    case State::IDLE:
-      acc.idle_s += dt;
-      acc.idle_wh += estimateWatts(cur.amps, settings.volts, settings.phases, settings.pfIdle) * dt / 3600;
-      break;
-    case State::ACTIVE:
-      acc.active_s += dt;
-      acc.active_wh += estimateWatts(cur.amps, settings.volts, settings.phases, settings.pfActive) * dt / 3600;
-      if (!settling) {
-        activeAmpsSum += cur.amps;
-        activeMgSum += vib.spec.total_mg;
-        activeN++;
-      }
-      break;
-    case State::DETACHED: acc.detached_s += dt; break;
-    default: acc.fault_s += dt;
+  if (vib.ok) {
+    bandSum[0] += vib.bands.low_mg;
+    bandSum[1] += vib.bands.mid_mg;
+    bandSum[2] += vib.bands.high_mg;
+    bandN++;
   }
 
   // LED: on = working, slow blink = idle, fast blink = fault/detached,
@@ -397,19 +495,37 @@ void loop() {
   // Diagnostics snapshot
   DiagInput d = {accel.type != hal::AccelType::NONE,
                  accel.type == hal::AccelType::ADXL345 || accel.type == hal::AccelType::LIS3DH,
-                 vib.stuck, vib.overrun, cur.mean_mv, cur.amps, vib.spec.total_mg,
-                 norm3(vib.gravity), detach.angle(), cur.overrange, cal.calibrated, detached,
+                 vib.stuck, vib.overrun, ct.mean_mv, ct.amps, workMg,
+                 norm3(vib.gravity), detach.angle(), ct.overrange, cal.calibrated, detached,
                  net::connected(), hal::wifiRssi()};
+  d.low_confidence = useEngine && engine.lowConfidenceS() > 120;
   xSemaphoreTake(lock, portMAX_DELAY);
   snap.state = (uint8_t)state;
-  snap.amps = cur.amps;
-  snap.bias_mv = cur.mean_mv;
-  snap.p2p_mv = cur.p2p_mv;
+  snap.amps = ct.amps;
+  snap.bias_mv = ct.mean_mv;
+  snap.p2p_mv = ct.p2p_mv;
   snap.ct_ok = ctOk;
-  snap.ct_overrange = cur.overrange;
-  snap.inrush = settling;
-  snap.vib_mg = vib.spec.total_mg;
-  snap.peak_hz = vib.spec.peak_hz;
+  snap.ct_overrange = ct.overrange;
+  snap.inrush = useEngine ? engine.masked() : settling;
+  snap.vib_mg = workMg;
+  snap.vib_low = vib.bands.low_mg;
+  snap.vib_mid = vib.bands.mid_mg;
+  snap.vib_high = vib.bands.high_mg;
+  snap.shock = vib.bands.shock;
+  snap.i_std = features.get().v[F_ISTD];
+  snap.i_crest = ct.crest;
+  snap.conf = (uint8_t)(useEngine ? engine.confidence() + 0.5f : 0);
+  snap.flags = faults.flags();
+  snap.attend = lastAttend;
+  snap.masked = useEngine && engine.masked();
+  snap.low_conf_s = engine.lowConfidenceS();
+  snap.cycle_count = cycles.count();
+  snap.inrush_peak_a = startup.lastPeakA();
+  snap.ramp_ms = startup.lastRampMs();
+  snap.starts = startup.starts();
+  snap.ramp_timeout = startup.lastTimedOut();
+  snap.last_cycle_ms = cycles.lastCycleMs();
+  snap.peak_hz = vib.bands.fine.peak_hz;
   memcpy(snap.gravity, vib.gravity, sizeof(snap.gravity));
   snap.gravity_mg = norm3(vib.gravity);
   snap.tilt_deg = cal.calibrated ? detach.angle() : 0;
@@ -443,13 +559,29 @@ void loop() {
     lastReportMs = now;
     acc.seq = ++seqNo;
     acc.end_ms = now;
-    acc.amps = cur.amps;
-    acc.vib_mg = vib.spec.total_mg;
-    acc.peak_hz = vib.spec.peak_hz;
+    acc.amps = ct.amps;
+    acc.vib_mg = workMg;
+    acc.vib_low = bandN ? bandSum[0] / bandN : 0;
+    acc.vib_mid = bandN ? bandSum[1] / bandN : 0;
+    acc.vib_high = bandN ? bandSum[2] / bandN : 0;
+    acc.cycles = cycles.count() - cyclesAtReport;
+    acc.last_cycle_ms = cycles.lastCycleMs();
+    acc.inrush_peak_a = startup.lastPeakA();
+    acc.ramp_ms = startup.lastRampMs();
+    acc.starts = startup.starts();
+    acc.ramp_timeout = startup.lastTimedOut();
+    cyclesAtReport = cycles.count();
+    bandSum[0] = bandSum[1] = bandSum[2] = 0;
+    bandN = 0;
+    acc.peak_hz = vib.bands.fine.peak_hz;
     acc.active_amps = activeN ? activeAmpsSum / activeN : 0;
     acc.active_mg = activeN ? activeMgSum / activeN : 0;
     acc.state = (uint8_t)state;
     acc.anomaly = anomaly.active();
+    acc.conf = (uint8_t)(useEngine ? engine.confidence() + 0.5f : 0);
+    acc.flags = flagsSeen | faults.flags();
+    acc.attend = lastAttend;
+    flagsSeen = 0;
     xSemaphoreTake(lock, portMAX_DELAY);
     outbox.push(acc);
     xSemaphoreGive(lock);

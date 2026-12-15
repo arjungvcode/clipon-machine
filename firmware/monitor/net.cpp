@@ -1,6 +1,7 @@
 // Wi-Fi, setup portal, device web pages (/, /diag, /cal, /update) and the
 // telemetry/command link to the server. Runs in its own task on core 0.
 #include <DNSServer.h>
+#include <ESPmDNS.h>
 #include <HTTPClient.h>
 #include <HTTPUpdateServer.h>
 #include <WebServer.h>
@@ -16,6 +17,9 @@ namespace net {
 
 static Settings cfg;
 static uint32_t bootId;
+static bool otaPending = false;  // freshly flashed image on trial
+static bool serverOk = false;    // a signed request has succeeded since boot
+static uint32_t otaSince = 0;
 
 static String esc(const String& in) {  // HTML and JSON safe enough for our values
   String o;
@@ -141,8 +145,8 @@ void runPortal(Settings& s) {
 
 String diagJson(const Snapshot& s) {
   String j;
-  j.reserve(1400);
-  char b[160];
+  j.reserve(2000);
+  char b[360];
   j += "{\"device\":\"" + esc(cfg.device) + "\",\"fw\":\"" FW_VERSION "\",";
   snprintf(b, sizeof(b), "\"uptime_s\":%lu,\"state\":\"%s\",", (unsigned long)s.uptime_s,
            mon::stateName((mon::State)s.state));
@@ -174,6 +178,20 @@ String diagJson(const Snapshot& s) {
   snprintf(b, sizeof(b), "],\"wifi\":{\"connected\":%s,\"rssi\":%d},",
            connected() ? "true" : "false", hal::wifiRssi());
   j += b;
+  snprintf(b, sizeof(b),
+           "\"bands\":{\"low_mg\":%.1f,\"mid_mg\":%.1f,\"high_mg\":%.1f,\"shock\":%s},"
+           "\"cycles\":{\"count\":%lu,\"last_ms\":%lu},"
+           "\"engine\":{\"conf\":%u,\"i_std\":%.2f,\"i_crest\":%.2f,\"masked\":%s,\"inrush_peak_a\":%.1f,"
+           "\"low_conf_s\":%.0f,\"flags\":%u,\"idle_sub\":\"%s\"},"
+           "\"health\":{\"heap_free\":%lu,\"reset_reason\":\"%s\",\"ota_pending\":%s,"
+           "\"server_ok\":%s,\"signing\":%s},",
+           s.vib_low, s.vib_mid, s.vib_high, s.shock ? "true" : "false",
+           (unsigned long)s.cycle_count, (unsigned long)s.last_cycle_ms,
+           (unsigned)s.conf, s.i_std, s.i_crest, s.masked ? "true" : "false", s.inrush_peak_a,
+           s.low_conf_s, (unsigned)s.flags, mon::attendName((mon::Attend)s.attend),
+           (unsigned long)hal::freeHeap(), hal::resetReason(), otaPending ? "true" : "false",
+           serverOk ? "true" : "false", cfg.sign ? "true" : "false");
+  j += b;
   snprintf(b, sizeof(b), "\"cal\":{\"calibrated\":%s,\"step\":\"%s\",\"remaining_s\":%lu,\"message\":\"",
            s.calibrated ? "true" : "false", mon::calStepName((mon::CalStep)s.cal_step),
            (unsigned long)(s.cal_remaining_ms / 1000));
@@ -195,18 +213,30 @@ String diagJson(const Snapshot& s) {
 }
 
 static String recordJson(const Record& r, const Snapshot& s) {
-  char b[700];
+  char b[1024];
   snprintf(b, sizeof(b),
-           "{\"v\":2,\"device\":\"%s\",\"boot\":%lu,\"seq\":%lu,\"age_s\":%lu,"
+           "{\"v\":3,\"device\":\"%s\",\"boot\":%lu,\"seq\":%lu,\"age_s\":%lu,"
            "\"off_s\":%.1f,\"idle_s\":%.1f,\"active_s\":%.1f,\"fault_s\":%.1f,"
            "\"detached_s\":%.1f,\"idle_wh\":%.3f,\"active_wh\":%.3f,\"amps\":%.2f,"
            "\"vib_mg\":%.1f,\"peak_hz\":%.1f,\"active_amps\":%.2f,\"active_mg\":%.1f,"
+           "\"vib_low_hz\":%.1f,\"vib_mid_hz\":%.1f,\"vib_high_hz\":%.1f,"
+           "\"cycle_count\":%lu,\"last_cycle_ms\":%lu,"
+           "\"inrush_peak_a\":%.2f,\"ramp_ms\":%lu,\"starts\":%lu,\"ramp_timeout\":%s,"
+           "\"conf\":%u,\"flags\":%u,\"setup_s\":%.1f,\"abandoned_s\":%.1f,\"idle_sub\":\"%s\","
+           "\"heap_free\":%lu,\"uptime_s\":%lu,\"reset_reason\":\"%s\","
            "\"state\":\"%s\",\"anomaly\":%s,\"rssi\":%d,\"queued\":%d,\"fw\":\"" FW_VERSION "\","
            "\"cal\":\"%s\"}",
            cfg.device.c_str(), (unsigned long)bootId, (unsigned long)r.seq,
            (unsigned long)((millis() - r.end_ms) / 1000), r.off_s, r.idle_s, r.active_s,
            r.fault_s, r.detached_s, r.idle_wh, r.active_wh, r.amps, r.vib_mg, r.peak_hz,
-           r.active_amps, r.active_mg, mon::stateName((mon::State)r.state),
+           r.active_amps, r.active_mg, r.vib_low, r.vib_mid, r.vib_high,
+           (unsigned long)r.cycles, (unsigned long)r.last_cycle_ms,
+           r.inrush_peak_a, (unsigned long)r.ramp_ms, (unsigned long)r.starts,
+           r.ramp_timeout ? "true" : "false",
+           (unsigned)r.conf, (unsigned)r.flags, r.setup_s, r.abandoned_s,
+           mon::attendName((mon::Attend)r.attend),
+           (unsigned long)hal::freeHeap(), (unsigned long)(millis() / 1000), hal::resetReason(),
+           mon::stateName((mon::State)r.state),
            r.anomaly ? "true" : "false", hal::wifiRssi(), s.queued,
            esc(String(s.cal_message)).c_str());
   return b;
@@ -225,26 +255,101 @@ static bool begin(HTTPClient& http, const String& url) {
   return http.begin(plain, url);
 }
 
+// ---------- server address: a fixed URL, "auto", or http://name.local:port ----------
+
+static String resolvedBase;
+static uint32_t resolvedAt = 0;
+
+// Splits http://host:port/... into scheme "http://", host and ":port".
+static bool localHost(const String& url, String& scheme, String& host, String& port) {
+  const int s = url.indexOf("://");
+  if (s < 0) return false;
+  scheme = url.substring(0, s + 3);
+  String rest = url.substring(s + 3);
+  const int slash = rest.indexOf('/');
+  if (slash >= 0) rest = rest.substring(0, slash);
+  const int colon = rest.indexOf(':');
+  host = colon >= 0 ? rest.substring(0, colon) : rest;
+  port = colon >= 0 ? rest.substring(colon) : String("");
+  return host.endsWith(".local");
+}
+
+// Empty when the server cannot be found right now.
+static String serverBase() {
+  if (resolvedBase.length() && millis() - resolvedAt < MDNS_RESOLVE_TTL_MS) return resolvedBase;
+  String out = cfg.server;
+  if (cfg.server == "auto") {
+    out = "";
+    if (MDNS.queryService("clipon", "tcp") > 0)  // the server advertises _clipon._tcp
+      out = "http://" + MDNS.IP(0).toString() + ":" + String(MDNS.port(0));
+  } else {
+    String scheme, host, port;
+    if (localHost(cfg.server, scheme, host, port)) {
+      host.remove(host.length() - 6);
+      const IPAddress ip = MDNS.queryHost(host.c_str());
+      out = ip == IPAddress((uint32_t)0) ? String("") : scheme + ip.toString() + port;
+    }
+  }
+  if (out.length()) { resolvedBase = out; resolvedAt = millis(); }
+  return out;
+}
+
+static void forgetServer() { resolvedBase = ""; }
+
+// ---------- request signing ----------
+// Signed mode sends X-Device and X-Signature = HMAC-SHA256(api key, payload) and
+// never puts the API key on the wire. Unsigned mode (sign off) sends X-Api-Key.
+static void sign(HTTPClient& http, const String& payload) {
+  if (!cfg.sign) {
+    http.addHeader("X-Api-Key", cfg.apiKey);
+    return;
+  }
+  char mac[65];
+  mon::hmacSha256Hex(cfg.apiKey.c_str(), (const uint8_t*)payload.c_str(), payload.length(), mac);
+  http.addHeader("X-Device", cfg.device);
+  http.addHeader("X-Signature", mac);
+}
+
+// The first successful round trip proves Wi-Fi, address, key and server: only then is
+// a freshly flashed image kept. Any reset before this rolls back to the old image.
+static void serverReached() {
+  serverOk = true;
+  if (otaPending && connected()) {
+    hal::otaMarkValid();
+    otaPending = false;
+    Serial.println("New firmware confirmed: Wi-Fi and server reachable.");
+  }
+}
+
 // 200 = stored; 400 = the server will never accept it, so drop it too.
 static bool post(const Record& r) {
+  const String base = serverBase();
+  if (!base.length()) { Serial.println("Server not found (mDNS)."); return false; }
   HTTPClient http;
-  if (!begin(http, cfg.server + "/api/telemetry")) return false;
+  if (!begin(http, base + "/api/telemetry")) return false;
   http.setTimeout(5000);
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Api-Key", cfg.apiKey);
   const String body = recordJson(r, snapshot());
+  sign(http, body);
   const int code = http.POST(body);
   http.end();
   if (code != 200) Serial.printf("Upload failed: %d\n", code);
+  if (code == 200) serverReached();
+  else if (code < 0) forgetServer();  // network error: look the server up again
   return code == 200 || code == 400;
 }
 
 static void pollCommand() {
+  const String base = serverBase();
+  if (!base.length()) return;
   HTTPClient http;
-  if (!begin(http, cfg.server + "/api/command?device=" + cfg.device)) return;
+  if (!begin(http, base + "/api/command?device=" + cfg.device)) return;
   http.setTimeout(4000);
-  http.addHeader("X-Api-Key", cfg.apiKey);
-  if (http.GET() == 200) {
+  sign(http, "cmd:" + cfg.device);
+  const int code = http.GET();
+  if (code < 0) forgetServer();
+  if (code == 200) {
+    serverReached();
     const String body = http.getString();
     const int k = body.indexOf("\"cmd\":\"");
     if (k >= 0) {
@@ -321,13 +426,21 @@ static void startWeb() {
 
 static void task(void*) {
   hal::watchdogAddThisTask();
+  otaPending = hal::otaPendingVerify();
+  otaSince = millis();
+  if (otaPending) Serial.println("New firmware on trial: it is kept once the server answers.");
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(cfg.device.c_str());
   WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
   uint32_t lastTry = millis(), lastPoll = 0;
   bool webStarted = false;
+  bool mdnsStarted = false;
   for (;;) {
     hal::watchdogFeed();
+    if (otaPending && millis() - otaSince > OTA_VERIFY_TIMEOUT_MS) {
+      Serial.println("New firmware never reached the server: rolling back.");
+      hal::otaRollback();
+    }
     if (WiFi.status() != WL_CONNECTED) {
       if (millis() - lastTry > 15000) {
         lastTry = millis();
@@ -342,6 +455,10 @@ static void task(void*) {
       Serial.printf("Wi-Fi connected: http://%s/  (RSSI %d dBm)\n",
                     WiFi.localIP().toString().c_str(), WiFi.RSSI());
       startWeb();
+    }
+    if (!mdnsStarted) {
+      mdnsStarted = true;
+      if (MDNS.begin(cfg.device.c_str())) MDNS.addService("http", "tcp", 80);
     }
     if (web) web->handleClient();
     if (millis() - lastPoll > COMMAND_POLL_MS) {

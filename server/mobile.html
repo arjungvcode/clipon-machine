@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Why did it stop?</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--line:#d5dae1;--text:#14181d;--mute:#5b6674;--accent:#0b66d6}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--line:#2b3440;--text:#eef2f6;--mute:#9aa7b5;--accent:#58a6ff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:18px/1.35 system-ui,sans-serif;padding:16px;max-width:30em;margin-inline:auto}
+h1{font-size:1.3em;margin:.2em 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:12px 0}
+.state{font-weight:800}.mute{color:var(--mute)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+button{font:inherit;font-weight:700;min-height:56px;border-radius:12px;border:2px solid var(--accent);background:transparent;color:var(--text);padding:8px}
+button:active,button.on{background:var(--accent);color:#fff}
+button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+#msg{min-height:1.5em;font-weight:700}
+</style>
+</head>
+<body>
+<h1 id="name">Machine</h1>
+<div class="card"><span class="state" id="state">…</span> <span class="mute" id="detail"></span></div>
+<div class="card">
+  <div id="ask">Why is it stopped?</div>
+  <div class="grid" id="reasons"></div>
+  <p id="msg" role="status" aria-live="polite"></p>
+</div>
+<script>
+'use strict';
+const parts=location.pathname.split('/');const dev=parts[parts.length-1];
+const t=new URLSearchParams(location.search).get('t')||'';
+const $=id=>document.getElementById(id);
+async function load(){
+  const r=await fetch('/api/m/'+encodeURIComponent(dev)+'?t='+encodeURIComponent(t),{cache:'no-store'});
+  if(!r.ok){$('msg').textContent='This link does not work. Scan the label on the machine again.';return}
+  const d=await r.json();
+  $('name').textContent=d.name;
+  $('state').textContent=d.state;
+  const e=d.event;
+  $('detail').textContent=e?(e.open?'stopped for '+Math.round(e.seconds/60)+' min':'last stop '+Math.round(e.seconds/60)+' min')+(e.reason?' · '+e.reason:''):'no stop recorded yet';
+  const box=$('reasons');box.replaceChildren();
+  if(!e){$('ask').textContent='Nothing to tag yet.';return}
+  for(const reason of d.reasons){
+    const b=document.createElement('button');b.textContent=reason;
+    if(e.reason===reason)b.classList.add('on');
+    b.onclick=()=>tag(reason);box.append(b);
+  }
+}
+async function tag(reason){
+  $('msg').textContent='Saving…';
+  const r=await fetch('/api/m/'+encodeURIComponent(dev)+'/tag',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({t:t,reason:reason})});
+  $('msg').textContent=r.ok?'Saved: '+reason+'. Thank you.':'Could not save. Try again.';
+  if(r.ok)load();
+}
+load();
+</script>
+</body>
+</html>

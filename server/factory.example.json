@@ -3,21 +3,106 @@
   "default": {
     "cost_per_hour": 600,
     "shifts": [
-      {"name": "A", "start": "08:00", "end": "16:30",
-       "days": ["mon", "tue", "wed", "thu", "fri", "sat"],
-       "breaks": [["10:30", "10:45"], ["12:30", "13:00"]]}
-    ]
+      {
+        "name": "A",
+        "start": "08:00",
+        "end": "16:30",
+        "days": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri",
+          "sat"
+        ],
+        "breaks": [
+          [
+            "10:30",
+            "10:45"
+          ],
+          [
+            "12:30",
+            "13:00"
+          ]
+        ]
+      }
+    ],
+    "tariff_per_kwh": 9,
+    "target_cycle_s": 0
   },
   "machines": {
-    "lathe-01": {"name": "Lathe 01", "cost_per_hour": 800},
-    "press-02": {"name": "Power press 02", "cost_per_hour": 1200},
-    "cnc-03": {"name": "CNC 03", "cost_per_hour": 2000,
+    "lathe-01": {
+      "name": "Lathe 01",
+      "cost_per_hour": 800
+    },
+    "press-02": {
+      "name": "Power press 02",
+      "cost_per_hour": 1200,
+      "target_cycle_s": 5,
+      "peak_kw": 9,
+      "tariff_per_kwh": 9
+    },
+    "cnc-03": {
+      "name": "CNC 03",
+      "cost_per_hour": 2000,
       "shifts": [
-        {"name": "A", "start": "08:00", "end": "16:30", "days": ["mon", "tue", "wed", "thu", "fri", "sat"],
-         "breaks": [["12:30", "13:00"]]},
-        {"name": "B", "start": "16:30", "end": "01:00", "days": ["mon", "tue", "wed", "thu", "fri"],
-         "breaks": [["20:30", "21:00"]]}
-      ]},
-    "drill-04": {"name": "Radial drill 04", "cost_per_hour": 400}
-  }
+        {
+          "name": "A",
+          "start": "08:00",
+          "end": "16:30",
+          "days": [
+            "mon",
+            "tue",
+            "wed",
+            "thu",
+            "fri",
+            "sat"
+          ],
+          "breaks": [
+            [
+              "12:30",
+              "13:00"
+            ]
+          ]
+        },
+        {
+          "name": "B",
+          "start": "16:30",
+          "end": "01:00",
+          "days": [
+            "mon",
+            "tue",
+            "wed",
+            "thu",
+            "fri"
+          ],
+          "breaks": [
+            [
+              "20:30",
+              "21:00"
+            ]
+          ]
+        }
+      ],
+      "target_cycle_s": 45
+    },
+    "drill-04": {
+      "name": "Radial drill 04",
+      "cost_per_hour": 400
+    }
+  },
+  "escalation": [
+    {
+      "after_min": 5,
+      "role": "dashboard"
+    },
+    {
+      "after_min": 15,
+      "role": "supervisor"
+    },
+    {
+      "after_min": 30,
+      "role": "manager"
+    }
+  ]
 }

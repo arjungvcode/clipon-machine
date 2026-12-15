@@ -5,7 +5,7 @@
 #pragma once
 #include <stdint.h>
 
-#define FW_VERSION "2.1.0"
+#define FW_VERSION "2.2.0"
 
 // ---- pins (ESP32-S3) ----
 constexpr int PIN_CT = 4;    // ADC1_CH3. Never an ADC2 pin: ADC2 stops working with Wi-Fi on.
@@ -46,11 +46,28 @@ constexpr uint32_t INRUSH_SETTLE_MS = 3000;  // motor start-up surge
 constexpr uint32_t CAL_STEP_MS = 20000;      // each calibration step
 constexpr float MAX_TILT_DEG = 25.0f;        // detach detection
 constexpr float ANOMALY_RATIO = 2.0f;
-constexpr int ANOMALY_WINDOWS = 30;
+constexpr int ANOMALY_WINDOWS = 60;           // ~0.55 s each
+constexpr uint32_t IDLE_GRACE_S = 30;        // [NVS: grace] ACTIVE -> IDLE only after this long
+constexpr uint32_t ACTIVE_ENTRY_MS = 2000;   // evidence needed to enter ACTIVE
+constexpr uint32_t OFF_ENTRY_MS = 3000;
+constexpr uint32_t ABANDON_MS = 600000;      // idle with no sign of life this long = abandoned
 constexpr uint32_t REPORT_MS = 30000;        // telemetry interval
 constexpr uint32_t COMMAND_POLL_MS = 5000;   // asks the server for commands
 constexpr int OUTBOX_LEN = 1440;             // 12 h of records in RAM during outages
 constexpr uint32_t WDT_TIMEOUT_S = 30;
+
+// ---- cycle counter [NVS: cycmin, cycdeb, cycspan, cycsrc] ----
+// The measuring window is about 1.5 s, so the shortest countable cycle is about 3 s.
+constexpr uint32_t CYCLE_MIN_MS = 3000;       // pulses closer than this are one cycle
+constexpr uint32_t CYCLE_DEBOUNCE_MS = 500;   // a level must hold this long
+constexpr float CYCLE_MIN_SPAN = 0.5f;        // smallest pulse: amps (or mg for source "vibration")
+constexpr int CYCLE_SOURCE = 0;               // 0 = activity score (0-1), 1 = RMS current, 2 = work vibration
+
+// ---- OTA safety ----
+// A new image must reach the server within this time or the unit rolls back.
+constexpr uint32_t OTA_VERIFY_TIMEOUT_MS = 10UL * 60 * 1000;
+// Server discovery: set the server to "auto" (finds _clipon._tcp) or http://name.local:8000.
+constexpr uint32_t MDNS_RESOLVE_TTL_MS = 10UL * 60 * 1000;
 
 // Setup Wi-Fi (SoftAP) password. Change it before deploying, and write it on
 // the enclosure label. 8+ characters.

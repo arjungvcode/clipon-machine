@@ -4,7 +4,12 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <utility>
+#ifdef NDEBUG
+#error "tests use assert(): do not compile with -DNDEBUG"
+#endif
 #include "monitor_core.h"
+#include "physics.h"
 using namespace mon;
 
 static void testCtScaling() {
@@ -229,7 +234,7 @@ static void testRingBuffer() {
 }
 
 static void testDiagnose() {
-  DiagInput d = {true, true, false, false, 1650, 0, 400, 1000, 2, false, true, false, true, -60};
+  DiagInput d = {true, true, false, false, 1650, 0, 400, 1000, 2, false, true, false, true, -60, false};
   uint32_t h = diagnose(d);
   assert(h == HINT_CT_ZERO_WHILE_VIBRATING);
   assert(strstr(hintText(HINT_CT_ZERO_WHILE_VIBRATING), "live and neutral"));
@@ -242,6 +247,8 @@ static void testDiagnose() {
   assert((h & HINT_ACCEL_MISSING) && (h & HINT_BIAS_LOW) && (h & HINT_WEAK_WIFI));
   d.wifi_connected = false;
   assert(diagnose(d) & HINT_NO_WIFI);
+  d = {true, true, false, false, 1650, 6, 40, 1000, 2, false, true, false, true, -60, true};
+  assert(diagnose(d) == HINT_LOW_CONFIDENCE);
   for (int i = 0; i < HINT_COUNT; i++) assert(strlen(hintText(1u << i)) > 10);
 }
 
@@ -254,18 +261,812 @@ static void testPower() {
   assert(strcmp(stateName(State::DETACHED), "DETACHED") == 0);
 }
 
+
+// ---------- OEE upgrade: bands, cycles, HMAC ----------
+
+// Builds 3 axes of n samples: gravity on z plus sines {freq, amplitude mg} on x.
+static void makeAxes(float* x, float* y, float* z, int n, float sr,
+                     std::initializer_list<std::pair<float, float>> tones) {
+  for (int i = 0; i < n; i++) {
+    float v = 0;
+    for (auto t : tones) v += t.second * sinf(2 * PI_F * t.first * i / sr);
+    x[i] = v;
+    y[i] = 0;
+    z[i] = 1000;
+  }
+}
+
+static void testBandSeparation() {
+  static float x[1024], y[1024], z[1024];
+  const float sr = 800;  // bin width at 256 points: 3.125 Hz
+  const float* axes[3] = {x, y, z};
+  // floor shock: 6.25 Hz, 500 mg peak -> only the low band, gated away
+  makeAxes(x, y, z, 1024, sr, {{6.25f, 500}});
+  VibBands b = analyzeBands(axes, 1024, sr);
+  assert(fabsf(b.low_mg - 353.6f) < 15);
+  assert(b.mid_mg < 5 && b.high_mg < 5);
+  assert(b.shock && b.gated_mg == 0);
+  // spindle: 56.25 Hz, 200 mg -> mid band, not a shock
+  makeAxes(x, y, z, 1024, sr, {{56.25f, 200}});
+  b = analyzeBands(axes, 1024, sr);
+  assert(fabsf(b.mid_mg - 141.4f) < 8);
+  assert(b.low_mg < 5 && b.high_mg < 5);
+  assert(!b.shock && fabsf(b.gated_mg - b.work_mg) < 0.01f);
+  // chatter: 181.25 Hz, 100 mg -> high band
+  makeAxes(x, y, z, 1024, sr, {{181.25f, 100}});
+  b = analyzeBands(axes, 1024, sr);
+  assert(fabsf(b.high_mg - 70.7f) < 5);
+  assert(b.low_mg < 3 && b.mid_mg < 3 && !b.shock);
+  // machine on a shaking floor: shock energy is only 1.5x the work energy -> still working
+  makeAxes(x, y, z, 1024, sr, {{6.25f, 300}, {56.25f, 200}});
+  b = analyzeBands(axes, 1024, sr);
+  assert(!b.shock && b.gated_mg > 120);
+  // band edges (Hann leakage reaches one bin, 3 Hz, to each side, so test two bins clear of the edge)
+  makeAxes(x, y, z, 256, sr, {{15.625f, 200}});
+  b = analyzeBands(axes, 256, sr);
+  assert(b.low_mg > 100 && b.mid_mg < 10);
+  makeAxes(x, y, z, 256, sr, {{25.0f, 200}});
+  b = analyzeBands(axes, 256, sr);
+  assert(b.mid_mg > 100 && b.low_mg < 10);
+  makeAxes(x, y, z, 256, sr, {{112.5f, 200}});
+  b = analyzeBands(axes, 256, sr);
+  assert(b.mid_mg > 100 && b.high_mg < 10);
+  makeAxes(x, y, z, 256, sr, {{128.125f, 200}});
+  b = analyzeBands(axes, 256, sr);
+  assert(b.high_mg > 100 && b.mid_mg < 10);
+  // too short a capture, or no sample rate: all zero, no crash
+  assert(analyzeBands(axes, 100, sr).work_mg == 0);
+  assert(analyzeBands(axes, 256, 0).work_mg == 0);
+  // 400 Hz sensor (LIS3DH): nothing above 200 Hz, the high band is just 120-200 Hz
+  makeAxes(x, y, z, 256, 400, {{150, 200}});
+  b = analyzeBands(axes, 256, 400);
+  assert(b.high_mg > 100);
+}
+
+// A floor shock must not turn IDLE into ACTIVE; a real cut must.
+static void testShockDoesNotMakeActive() {
+  static float x[1024], y[1024], z[1024];
+  const float* axes[3] = {x, y, z};
+  Thresholds t;  // work_mg 150
+  StateDetector d(20000);
+  makeAxes(x, y, z, 1024, 800, {{6.25f, 1200}});  // violent, but low frequency
+  VibBands shock = analyzeBands(axes, 1024, 800);
+  assert(shock.low_mg > t.work_mg);                // the old total-energy rule would trigger
+  assert(d.update(1000, 6, shock.gated_mg, true, t) == State::IDLE);
+  makeAxes(x, y, z, 1024, 800, {{56.25f, 400}});
+  VibBands cut = analyzeBands(axes, 1024, 800);
+  assert(d.update(2000, 6, cut.gated_mg, true, t) == State::ACTIVE);
+}
+
+// Feeds a rectangular pulse train (period, width in ms) to the counter every dt ms.
+struct Train { uint32_t count, last; };
+static Train runTrain(CycleCounter& c, uint32_t t0, uint32_t t1, uint32_t dt, uint32_t period,
+                      uint32_t width, float lo, float hi) {
+  for (uint32_t t = t0; t < t1; t += dt) c.update(t, (t % period) < width ? hi : lo);
+  return {c.count(), c.lastCycleMs()};
+}
+
+static void testCycleCounter() {
+  {  // 12 s cycle, 4 s cut, sampled every 1.5 s like the firmware
+    CycleCounter c;
+    runTrain(c, 0, 300000, 1500, 12000, 4000, 2.0f, 9.0f);
+    assert(c.count() >= 24 && c.count() <= 25);        // 25 cycles in 300 s, first may be missed
+    assert(c.lastCycleMs() >= 10500 && c.lastCycleMs() <= 13500);
+  }
+  {  // fast sampling gives the exact period
+    CycleCounter c;
+    runTrain(c, 0, 100000, 200, 10000, 3000, 1.0f, 8.0f);
+    assert(c.count() == 9);  // the pulse already running at t=0 has no known low level
+    assert(c.lastCycleMs() >= 9800 && c.lastCycleMs() <= 10200);
+  }
+  {  // a steady-running machine has no pulses
+    CycleCounter c;
+    for (uint32_t t = 0; t < 120000; t += 500) c.update(t, 8.0f + 0.05f * ((t / 500) % 3));
+    assert(c.count() == 0);
+  }
+  {  // sensor noise on a flat signal is below min_span
+    CycleCounter c;
+    for (uint32_t t = 0; t < 120000; t += 200) c.update(t, 5.0f + ((t / 200) % 2 ? 0.2f : -0.2f));
+    assert(c.count() == 0);
+  }
+  {  // debounce: a one-sample glitch is not a cycle, a held pulse is
+    CycleConfig cfg;
+    cfg.debounce_ms = 600;
+    CycleCounter c(cfg);
+    for (uint32_t t = 0; t < 20000; t += 200) c.update(t, 2.0f);
+    c.update(20000, 9.0f);
+    for (uint32_t t = 20200; t < 40000; t += 200) c.update(t, 2.0f);
+    assert(c.count() == 0);
+    for (uint32_t t = 40000; t < 44000; t += 200) c.update(t, 9.0f);  // 4 s pulse
+    assert(c.count() == 1);
+  }
+  {  // min cycle duration: two hits 1.5 s apart are one cycle
+    CycleConfig cfg;
+    cfg.min_cycle_ms = 3000;
+    cfg.debounce_ms = 0;
+    CycleCounter c(cfg);
+    for (uint32_t t = 0; t < 20000; t += 100) c.update(t, 1.0f);
+    uint32_t t = 20000;
+    for (int hit = 0; hit < 2; hit++) {
+      for (int i = 0; i < 5; i++, t += 100) c.update(t, 9.0f);   // 0.5 s hit
+      for (int i = 0; i < 10; i++, t += 100) c.update(t, 1.0f);  // 1 s gap
+    }
+    assert(c.count() == 1);
+    for (int i = 0; i < 40; i++, t += 100) c.update(t, 1.0f);
+    for (int i = 0; i < 5; i++, t += 100) c.update(t, 9.0f);
+    assert(c.count() == 2);
+  }
+  {  // adaptive: the pulse height halves, counting continues
+    CycleCounter c;
+    runTrain(c, 0, 200000, 500, 10000, 3000, 1.0f, 10.0f);
+    const uint32_t before = c.count();
+    runTrain(c, 200000, 600000, 500, 10000, 3000, 1.0f, 5.0f);
+    assert(c.count() - before >= 35);  // 40 cycles; a few lost while the high level fades
+  }
+  {  // slow-cycle degradation shows in last_cycle_ms
+    CycleCounter c;
+    runTrain(c, 0, 200000, 200, 10000, 3000, 1.0f, 8.0f);
+    const uint32_t fast = c.lastCycleMs();
+    runTrain(c, 200000, 500000, 200, 14000, 3000, 1.0f, 8.0f);
+    assert(c.lastCycleMs() > fast + 2500);
+  }
+  {  // powered off: pulse state cleared, a break is not a 30-minute cycle
+    CycleCounter c;
+    runTrain(c, 0, 60000, 200, 10000, 3000, 1.0f, 8.0f);
+    for (uint32_t t = 60000; t < 1860000; t += 1000) c.update(t, 0.1f, false);
+    const uint32_t n = c.count();
+    runTrain(c, 1860000, 1880000, 200, 10000, 3000, 1.0f, 8.0f);
+    assert(c.count() > n);
+    assert(c.lastCycleMs() == 0 || c.lastCycleMs() < 20000);
+  }
+  {  // millis() wraps after 49 days
+    CycleCounter c;
+    uint32_t t = 0xFFFFFFFFu - 40000u;
+    for (int i = 0; i < 400; i++, t += 200) c.update(t, ((i * 200) % 10000) < 3000 ? 8.0f : 1.0f);
+    assert(c.count() >= 7);
+  }
+}
+
+static bool hexIs(const uint8_t* mac, const char* want) {
+  char got[65];
+  static const char hex[] = "0123456789abcdef";
+  for (int i = 0; i < 32; i++) { got[2 * i] = hex[mac[i] >> 4]; got[2 * i + 1] = hex[mac[i] & 15]; }
+  got[64] = 0;
+  return strcmp(got, want) == 0;
+}
+
+static void testHmac() {
+  uint8_t mac[32];
+  {  // SHA-256 known answers (FIPS 180-4)
+    Sha256 s;
+    s.update((const uint8_t*)"abc", 3);
+    s.finish(mac);
+    assert(hexIs(mac, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    s.reset();
+    s.finish(mac);
+    assert(hexIs(mac, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    // 1,000,000 x 'a' in odd-sized pieces exercises the block buffering
+    s.reset();
+    uint8_t chunk[137];
+    memset(chunk, 'a', sizeof(chunk));
+    size_t left = 1000000;
+    while (left) { const size_t n = left < sizeof(chunk) ? left : sizeof(chunk); s.update(chunk, n); left -= n; }
+    s.finish(mac);
+    assert(hexIs(mac, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
+  }
+  {  // RFC 4231 test case 1
+    uint8_t key[20];
+    memset(key, 0x0b, sizeof(key));
+    hmacSha256(key, 20, (const uint8_t*)"Hi There", 8, mac);
+    assert(hexIs(mac, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"));
+  }
+  {  // RFC 4231 test case 2
+    hmacSha256((const uint8_t*)"Jefe", 4, (const uint8_t*)"what do ya want for nothing?", 28, mac);
+    assert(hexIs(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+  }
+  {  // RFC 4231 test case 6: key longer than the block size
+    uint8_t key[131];
+    memset(key, 0xaa, sizeof(key));
+    const char* msg = "Test Using Larger Than Block-Size Key - Hash Key First";
+    hmacSha256(key, 131, (const uint8_t*)msg, strlen(msg), mac);
+    assert(hexIs(mac, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"));
+  }
+  {  // the hex helper the firmware uses, with a telemetry-shaped body
+    char hex[65];
+    const char* body = "{\"device\":\"press-02\",\"boot\":7,\"seq\":42}";
+    hmacSha256Hex("0123456789abcdef", (const uint8_t*)body, strlen(body), hex);
+    assert(strlen(hex) == 64);
+    char hex2[65];
+    hmacSha256Hex("0123456789abcdeg", (const uint8_t*)body, strlen(body), hex2);
+    assert(strcmp(hex, hex2) != 0);  // one wrong key character changes everything
+    // pinned so server/test_app.py can check the same value
+    printf("  telemetry HMAC sample: %s\n", hex);
+  }
+}
+
+// ======================================================================
+// Accuracy engine: adversarial physics tests
+// ======================================================================
+//
+// A synthetic lathe is run through the same measuring cadence as the firmware
+// and the engine's accounted seconds per state are compared with the truth.
+// The old threshold logic (StateDetector on total vibration and current, with
+// thresholds from the same calibration) runs on the very same signals.
+
+namespace {
+
+using phys::Load;
+using phys::Segment;
+using phys::World;
+
+constexpr double ROUND_S = 0.52;  // 200 ms CT + 320 ms accelerometer
+
+Load offLoad() { Load l; l.noise_mg = 4; return l; }
+Load idleLoad(float h = 0) {
+  Load l; l.i_fund = 5.6f; l.h3 = l.h5 = h; l.mod_depth = 0.01f; l.mod_hz = 1.3f;
+  l.spin_mg = 90; l.spin_hz = 58; l.noise_mg = 12; return l;
+}
+Load cutLoad(float h = 0) {
+  Load l; l.i_fund = 7.9f; l.h3 = l.h5 = h; l.mod_depth = 0.10f; l.mod_hz = 2.1f;
+  l.spin_mg = 130; l.spin_hz = 58; l.chatter_mg = 150; l.noise_mg = 25; return l;
+}
+Segment seg(double s, int truth, const Load& l, bool start = false) { return {s, truth, l, start}; }
+
+// What the engine and the old logic learned from the same calm calibration.
+struct Trained {
+  FeatModel model;
+  Thresholds naive;
+  bool ok = false;
+};
+
+Trained calibrate(float harmonics) {
+  World w;
+  w.rng.s ^= 0x9e3779b97f4a7c15ULL;
+  w.seg = {seg(26, 0, offLoad()), seg(26, 1, idleLoad(harmonics)), seg(26, 2, cutLoad(harmonics))};
+  FeatureAggregator agg;
+  FeatureStats st[3];
+  CalStats ns[3];
+  const float g[3] = {0, 0, 1000}, bands[BANDS] = {0, 0, 0, 0};
+  for (double t = 0; t + ROUND_S <= w.duration(); t += ROUND_S) {
+    const int truth = w.truth(t);
+    uint16_t mv[800];
+    float x[256], y[256], z[256];
+    w.ct(t, mv);
+    w.accel(t + 0.2, x, y, z);
+    const CtWindow ct = ctWindow(mv, 800, w.apv, 0.15f, 120, 3050);
+    const float* axes[3] = {x, y, z};
+    const VibBands vb = analyzeBands(axes, 256, 800);
+    const double into = t - w.begin(w.index(t));
+    if (into > 5 && into < w.seg[w.index(t)].seconds - 1)
+      ns[truth].add(ct.amps, sqrtf(vb.low_mg * vb.low_mg + vb.mid_mg * vb.mid_mg + vb.high_mg * vb.high_mg), g, bands);
+    if (agg.add((uint32_t)((t + ROUND_S) * 1000), ct, vb) && into > 5 && into < w.seg[w.index(t)].seconds - 1)
+      st[truth].add(agg.get());
+  }
+  Trained r;
+  const ModelResult m = buildModel(st[0], st[1], st[2]);
+  const CalResult n = computeThresholds(ns[0], ns[1], ns[2]);
+  r.ok = m.ok && n.ok;
+  r.model = m.model;
+  r.naive = n.th;
+  if (!r.ok) printf("  calibration failed: %s / %s\n", m.message, n.message);
+  return r;
+}
+
+struct Outcome {
+  double truth[3] = {0, 0, 0}, meas[3] = {0, 0, 0};
+  double ntruth[3] = {0, 0, 0}, naive[3] = {0, 0, 0}, naive_fault = 0;
+  double i_err_sum = 0, i_err_n = 0, peak_err_sum = 0;
+  int low_conf_ticks = 0, ticks = 0, min_conf_steady = 100;
+  double err() const {
+    const double T = truth[0] + truth[1] + truth[2];
+    return 0.5 * (fabs(meas[0] - truth[0]) + fabs(meas[1] - truth[1]) + fabs(meas[2] - truth[2])) / T;
+  }
+  double naiveErr() const {
+    const double T = ntruth[0] + ntruth[1] + ntruth[2];
+    return 0.5 * (fabs(naive[0] - ntruth[0]) + fabs(naive[1] - ntruth[1]) + fabs(naive[2] - ntruth[2]) + naive_fault) / T;
+  }
+};
+
+// Runs the whole world through the engine and through the old logic.
+Outcome run(World& w, const Trained& tr, const EngineConfig& ec = EngineConfig()) {
+  Outcome o;
+  FeatureAggregator agg;
+  StateEngine eng(ec);
+  StateDetector old(20000, 60000);
+  InrushFilter inrush(3000);
+  double tick_truth[3] = {0, 0, 0};
+  uint32_t last_tick = 0;
+  for (double t = 0; t + ROUND_S <= w.duration(); t += ROUND_S) {
+    const int truth = w.truth(t + ROUND_S / 2);
+    uint16_t mv[800];
+    float x[256], y[256], z[256];
+    w.ct(t, mv);
+    w.accel(t + 0.2, x, y, z);
+    const CtWindow ct = ctWindow(mv, 800, w.apv, 0.15f, 120, 3050);
+    const float* axes[3] = {x, y, z};
+    const VibBands vb = analyzeBands(axes, 256, 800);
+    const uint32_t now = (uint32_t)((t + ROUND_S) * 1000);
+    tick_truth[truth] += ROUND_S;
+    o.ntruth[truth] += ROUND_S;
+    // old logic: total vibration (everything above DC), current trusted after the inrush filter
+    const float total = sqrtf(vb.low_mg * vb.low_mg + vb.mid_mg * vb.mid_mg + vb.high_mg * vb.high_mg);
+    const bool settling = inrush.update(now, ct.amps, tr.naive.off_amps);
+    const State ns = old.update(now, ct.amps, total, true, tr.naive, !settling);
+    if (ns == State::FAULT) o.naive_fault += ROUND_S; else o.naive[(int)ns] += ROUND_S;
+    if (agg.add(now, ct, vb)) {
+      const float dt = (now - last_tick) / 1000.0f;
+      last_tick = now;
+      const Credit cr = eng.update(now, dt, agg.get(), tr.model, 1000.0f);
+      for (int i = 0; i < 3; i++) { o.meas[i] += cr.s[i]; o.truth[i] += tick_truth[i]; tick_truth[i] = 0; }
+      o.ticks++;
+    }
+  }
+  const Credit rest = eng.flush();
+  for (int i = 0; i < 3; i++) o.meas[i] += rest.s[i];
+  return o;
+}
+
+void report(const char* name, const Outcome& o) {
+  printf("  %-34s engine %.2f%%   old threshold logic %.1f%%\n", name, 100 * o.err(), 100 * o.naiveErr());
+}
+
+}  // namespace
+
+// (a) 50 Hz mains with 30% 3rd and 5th harmonics from a VFD
+static void testVfdHarmonics() {
+  const Trained tr = calibrate(0.3f);
+  assert(tr.ok);
+  // the current itself: true RMS includes the harmonics (x1.086); a peak/sqrt(2) reading does not
+  World w;
+  w.seg = {seg(30, 0, offLoad()), seg(30, 1, [] { Load l = idleLoad(0.3f); l.mod_depth = 0; return l; }()),
+           seg(30, 2, [] { Load l = cutLoad(0.3f); l.mod_depth = 0; return l; }())};
+  double worst = 0, worst_peak = 1e9;
+  for (double t = 31; t + ROUND_S < 90; t += ROUND_S) {
+    if (fabs(t - 60) < 2) continue;
+    uint16_t mv[800];
+    w.ct(t, mv);
+    const CtWindow c = ctWindow(mv, 800, w.apv, 0.15f, 120, 3050);
+    const Load& l = w.seg[w.index(t)].load;
+    const double truth = l.i_fund * sqrt(1 + l.h3 * l.h3 + l.h5 * l.h5);
+    worst = fmax(worst, fabs(c.amps - truth) / truth);
+    worst_peak = fmin(worst_peak, 0);  // keep the variable used below
+    const double naive_peak = c.peak_amps / 1.41421356;
+    worst_peak = fmax(worst_peak, fabs(naive_peak - truth) / truth);
+  }
+  printf("  VFD current: true RMS worst error %.2f%%, peak/sqrt2 estimate off by up to %.0f%%\n",
+         100 * worst, 100 * worst_peak);
+  assert(worst < 0.02);
+  assert(worst_peak > 0.10);  // the naive estimate would have been wrong by more than 10%
+
+  World w2;
+  w2.rng.s ^= 12345;
+  w2.seg = {seg(60, 0, offLoad()), seg(60, 1, idleLoad(0.3f)), seg(120, 2, cutLoad(0.3f)),
+            seg(60, 1, idleLoad(0.3f)), seg(90, 2, cutLoad(0.3f)), seg(60, 0, offLoad())};
+  const Outcome o = run(w2, tr);
+  report("VFD harmonics, state time", o);
+  assert(o.err() < 0.02);
+}
+
+// (b) a free-spinning lathe is not cutting, even when it shakes as hard as a light cut
+static void testFreeSpinVsCutting() {
+  const Trained tr = calibrate(0);
+  assert(tr.ok);
+  Load rough = idleLoad();  // worn chuck: the spindle tone wanders +-35% and noise is high
+  rough.spin_mg = 130; rough.wander = 0.35f; rough.noise_mg = 30;
+  World w;
+  w.rng.s ^= 777;
+  w.seg = {seg(40, 0, offLoad()), seg(70, 1, rough), seg(90, 2, cutLoad()), seg(70, 1, rough),
+           seg(90, 2, cutLoad()), seg(70, 1, rough), seg(40, 0, offLoad())};
+  const Outcome o = run(w, tr);
+  report("free spin (worn chuck) vs cutting", o);
+  assert(o.err() < 0.02);
+  assert(o.naiveErr() > o.err());
+}
+
+// Honest limit: a spindle speed the calibration never saw. The engine must say
+// it is unsure and say so (a long run of no-vote windows) instead of being sure.
+static void testUnseenSpeedIsFlagged() {
+  const Trained tr = calibrate(0);
+  assert(tr.ok);
+  Load fast = idleLoad();
+  fast.i_fund = 6.3f; fast.spin_mg = 150; fast.spin_hz = 97; fast.noise_mg = 20;
+  World w;
+  w.seg = {seg(40, 1, idleLoad()), seg(60, 1, fast)};
+  FeatureAggregator agg;
+  StateEngine eng;
+  uint32_t last = 0;
+  for (double t = 0; t + ROUND_S <= w.duration(); t += ROUND_S) {
+    uint16_t mv[800];
+    float x[256], y[256], z[256];
+    w.ct(t, mv);
+    w.accel(t + 0.2, x, y, z);
+    const float* axes[3] = {x, y, z};
+    const CtWindow ct = ctWindow(mv, 800, w.apv, 0.15f, 120, 3050);
+    const VibBands vb = analyzeBands(axes, 256, 800);
+    const uint32_t now = (uint32_t)((t + ROUND_S) * 1000);
+    if (agg.add(now, ct, vb)) {
+      eng.update(now, (now - last) / 1000.0f, agg.get(), tr.model, 1000);
+      last = now;
+    }
+  }
+  printf("  unseen spindle speed: state %s, %.0f s flagged as matching no calibrated condition\n",
+         stateName(eng.state()), eng.lowConfidenceS());
+  assert(eng.lowConfidenceS() > 40);  // reported, so the dashboard can ask for a recalibration
+}
+
+// (c) 12 s part-swap pauses inside production are production
+static void testPartSwapPauses() {
+  const Trained tr = calibrate(0);
+  assert(tr.ok);
+  World w;
+  w.rng.s ^= 4242;
+  w.seg.push_back(seg(60, 0, offLoad()));
+  for (int i = 0; i < 7; i++) {
+    w.seg.push_back(seg(40, 2, cutLoad()));
+    w.seg.push_back(seg(12, 2, idleLoad()));  // load/unload: spindle turning, not cutting
+  }
+  w.seg.push_back(seg(40, 2, cutLoad()));
+  w.seg.push_back(seg(120, 1, idleLoad()));
+  w.seg.push_back(seg(60, 0, offLoad()));
+  const Outcome o = run(w, tr);
+  report("12 s part swaps", o);
+  assert(o.err() < 0.02);
+  assert(o.naiveErr() > o.err());
+  // the pauses really stay inside ACTIVE: ACTIVE seconds match production seconds
+  assert(fabs(o.meas[2] - 8 * 40 - 7 * 12) < 0.02 * 600);
+}
+
+// (d) a neighbour's press hitting the floor at 0.4 g every 3.7 s
+static void testFloorShock() {
+  const Trained tr = calibrate(0);
+  assert(tr.ok);
+  World w;
+  w.rng.s ^= 99;
+  w.seg = {seg(150, 0, offLoad()), seg(150, 1, idleLoad()), seg(100, 2, cutLoad()), seg(100, 0, offLoad())};
+  for (double t = 2.0; t < w.duration() - 1; t += 3.7) w.shocks.push_back({t});
+  const Outcome o = run(w, tr);
+  report("0.4 g floor shock, any state", o);
+  assert(o.err() < 0.02);
+  assert(o.naiveErr() > 0.05);  // the old logic is fooled (or raises a false FAULT)
+  assert(o.naiveErr() > o.err());
+}
+
+// (e) 6x motor start-up inrush with a start-up jerk
+static void testInrush() {
+  const Trained tr = calibrate(0);
+  assert(tr.ok);
+  World w;
+  w.rng.s ^= 31337;
+  w.seg = {seg(40, 0, offLoad()), seg(60, 1, idleLoad(), true), seg(40, 0, offLoad()),
+           seg(40, 1, idleLoad(), true), seg(80, 2, cutLoad()), seg(40, 0, offLoad()),
+           seg(60, 1, idleLoad(), true), seg(40, 0, offLoad())};
+  const Outcome o = run(w, tr);
+  report("6x inrush at every start", o);
+  assert(o.err() < 0.02);
+  assert(o.naiveErr() > o.err());
+}
+
+// ======================================================================
+// Physical intelligence: setup vs abandoned, fault matrix, wear
+// ======================================================================
+
+static int impactsIn(World& w, double t, bool* shock_out = nullptr, bool force_not_shock = false) {
+  float x[256], y[256], z[256];
+  w.accel(t, x, y, z);
+  const float* axes[3] = {x, y, z};
+  const VibBands vb = analyzeBands(axes, 256, 800);
+  if (shock_out) *shock_out = vb.shock;
+  return detectImpacts(axes, 256, 800, force_not_shock ? false : vb.shock).count;
+}
+
+static void testImpactDetector() {
+  // a tool knock inside an idling machine's vibration is one impact
+  World w;
+  w.seg = {seg(60, 1, idleLoad())};
+  w.knocks = {{10.1}};
+  assert(impactsIn(w, 10.0) == 1);
+  assert(impactsIn(w, 20.0) == 0);  // nothing there
+  // a 0.4 g floor shock is not a knock. On a quiet machine the low band dominates...
+  World f;
+  f.seg = {seg(60, 0, offLoad())};
+  f.shocks = {{10.1}};
+  bool sh = false;
+  assert(impactsIn(f, 10.0, &sh) == 0);
+  assert(sh);
+  // ...and even on an idling machine, where the band check cannot flag it, the long
+  // low-frequency ring is invisible to the second-difference detector
+  World fi;
+  fi.seg = {seg(60, 1, idleLoad())};
+  fi.shocks = {{10.1}};
+  assert(impactsIn(fi, 10.0, nullptr, true) == 0);
+  // two knocks in one window are two impacts; the same knock on an OFF machine counts too
+  World two;
+  two.seg = {seg(60, 0, offLoad())};
+  two.knocks = {{5.05}, {5.2}};
+  assert(impactsIn(two, 5.0) == 2);
+  // sensor noise alone never produces impacts
+  World quiet;
+  quiet.seg = {seg(60, 0, offLoad())};
+  int false_hits = 0;
+  for (double t = 0; t < 50; t += 0.32) false_hits += impactsIn(quiet, t);
+  assert(false_hits == 0);
+}
+
+static void testAttendance() {
+  AttendanceTracker a;
+  // idle machine, operator knocks 3 times in 40 s: changeover
+  AttendResult r = a.update(1000, State::IDLE, true);
+  assert(r.kind == Attend::NONE);
+  a.addImpacts(10000, 1);
+  a.addImpacts(25000, 1);
+  assert(a.update(26000, State::IDLE, true).kind == Attend::NONE);  // two are not enough
+  a.addImpacts(40000, 1);
+  assert(a.update(41000, State::IDLE, true).kind == Attend::SETUP);
+  assert(a.update(60000, State::OFF, true).kind == Attend::SETUP);   // machine off, still being set up
+  // the knocks stop; 10 min of flatline later it is abandoned, backdated once
+  assert(a.update(41000 + 130000, State::IDLE, true).kind == Attend::NONE);
+  assert(a.update(60000 + 599000, State::IDLE, true).kind == Attend::NONE);  // last sign of life: 60 s
+  r = a.update(60000 + 601000, State::IDLE, true);
+  assert(r.kind == Attend::ABANDONED && fabsf(r.backfill_s - 600) < 1);
+  r = a.update(60000 + 602000, State::IDLE, true);
+  assert(r.kind == Attend::ABANDONED && r.backfill_s == 0);  // credited only once
+  // a knock ends it at once
+  a.addImpacts(60000 + 700000, 1);
+  assert(a.update(60000 + 701000, State::IDLE, true).kind == Attend::NONE);
+  // an OFF machine nobody touches is simply OFF, not abandoned
+  AttendanceTracker b;
+  assert(b.update(0, State::OFF, true).kind == Attend::NONE);
+  assert(b.update(3600000, State::OFF, true).kind == Attend::NONE);
+  // working resets the clock
+  AttendanceTracker c;
+  c.update(0, State::IDLE, true);
+  c.update(500000, State::ACTIVE, true);
+  assert(c.update(1000000, State::IDLE, true).kind == Attend::NONE);
+  assert(c.update(1000000 + 601000, State::IDLE, true).kind == Attend::ABANDONED);
+}
+
+static Features feat(float amps, float istd, float lo, float mid, float high) {
+  Features f = {};
+  f.v[F_IRMS] = amps; f.v[F_ISTD] = istd; f.v[F_ICREST] = 1.45f;
+  f.v[F_VLOW] = lo; f.v[F_VMID] = mid; f.v[F_VHIGH] = high;
+  return f;
+}
+
+static void testFaultMatrix() {
+  const Trained tr = calibrate(0);
+  assert(tr.ok);
+  const FeatModel& m = tr.model;
+  {  // locked rotor: three times the working current, nothing shaking
+    FaultMatrix fm;
+    uint8_t fl = 0;
+    for (int i = 0; i < 6; i++) fl = fm.update(1000, State::ACTIVE, false, 90, feat(24, 0.2f, 2, 6, 8), m);
+    assert(fl & FLT_MOTOR_STALL_JAM);
+    assert(!(fl & FLT_GHOST_ACTIVE_DRY_RUN));
+    for (int i = 0; i < 4; i++) fl = fm.update(1000, State::IDLE, false, 90, feat(5.6f, 0.03f, 4, 91, 17), m);
+    assert(!(fl & FLT_MOTOR_STALL_JAM));  // clears when it frees up
+  }
+  {  // the start-up surge is not a stall
+    FaultMatrix fm;
+    uint8_t fl = 0;
+    for (int i = 0; i < 6; i++) fl = fm.update(1000, State::IDLE, true, 90, feat(24, 0.2f, 2, 6, 8), m);
+    assert(fl == 0);
+  }
+  {  // a hard cut: high current WITH high vibration is not a stall
+    FaultMatrix fm;
+    uint8_t fl = 0;
+    for (int i = 0; i < 10; i++) fl = fm.update(1000, State::ACTIVE, false, 95, feat(14, 0.6f, 9, 150, 190), m);
+    assert(fl == 0);
+  }
+  {  // air cutting: working current, no cutting vibration, for 10 s
+    FaultMatrix fm;
+    uint8_t fl = 0;
+    for (int i = 0; i < 9; i++) fl = fm.update(1000, State::ACTIVE, false, 60, feat(7.7f, 0.3f, 5, 100, 22), m);
+    assert(!(fl & FLT_GHOST_ACTIVE_DRY_RUN));  // not yet
+    for (int i = 0; i < 3; i++) fl = fm.update(1000, State::ACTIVE, false, 60, feat(7.7f, 0.3f, 5, 100, 22), m);
+    assert(fl & FLT_GHOST_ACTIVE_DRY_RUN);
+    for (int i = 0; i < 4; i++) fl = fm.update(1000, State::ACTIVE, false, 95, feat(7.9f, 0.4f, 9, 132, 152), m);
+    assert(!(fl & FLT_GHOST_ACTIVE_DRY_RUN));  // real cutting clears it
+  }
+  {  // normal cutting for a long time raises nothing
+    FaultMatrix fm;
+    for (int i = 0; i < 600; i++)
+      assert(fm.update(1000, State::ACTIVE, false, 95, feat(7.9f, 0.4f, 9, 132, 152), m) == 0);
+  }
+}
+
+static void testWearDrift() {
+  {  // a healthy day, then both current and vib_high creep up
+    WearTracker wt;
+    for (int i = 0; i < 3600; i++) assert(!wt.update(1.0f, true, 7.9f, 150));       // learn + steady hour
+    bool seen = false;
+    for (int i = 0; i < 3600; i++) {  // over one hour: +25% current, +45% high band
+      const float k = (float)i / 3600;
+      seen |= wt.update(1.0f, true, 7.9f * (1 + 0.25f * k), 150 * (1 + 0.45f * k));
+    }
+    assert(seen);
+  }
+  {  // only current drifts (a different job): no wear flag
+    WearTracker wt;
+    for (int i = 0; i < 3600; i++) wt.update(1.0f, true, 7.9f, 150);
+    bool seen = false;
+    for (int i = 0; i < 7200; i++) seen |= wt.update(1.0f, true, 7.9f * 1.3f, 150);
+    assert(!seen);
+  }
+  {  // slow normal wander (+-5%) for 8 hours: no flag
+    WearTracker wt;
+    bool seen = false;
+    for (int i = 0; i < 8 * 3600; i++)
+      seen |= wt.update(1.0f, true, 7.9f * (1 + 0.05f * sinf(i / 900.0f)), 150 * (1 + 0.05f * sinf(i / 700.0f)));
+    assert(!seen);
+  }
+  {  // time that is not confirmed working teaches nothing
+    WearTracker wt;
+    for (int i = 0; i < 5000; i++) wt.update(1.0f, false, 20, 400);
+    assert(!wt.flag());
+  }
+}
+
+// An unplugged CT must not hide a machine that is clearly running; floor shock must not fake one.
+static void testCtMismatch() {
+  const Trained tr = calibrate(0);
+  assert(tr.ok);
+  {  // CT unplugged: current reads zero while the spindle turns
+    World w;
+    w.seg = {seg(120, 1, [] { Load l = idleLoad(); l.i_fund = 0; return l; }())};
+    FeatureAggregator agg;
+    CtMismatch mm;
+    bool fired = false;
+    double first = -1;
+    for (double t = 0; t + ROUND_S <= w.duration(); t += ROUND_S) {
+      uint16_t mv[800];
+      float x[256], y[256], z[256];
+      w.ct(t, mv); w.accel(t + 0.2, x, y, z);
+      const float* axes[3] = {x, y, z};
+      const CtWindow ct = ctWindow(mv, 800, w.apv, 0.15f, 120, 3050);
+      const VibBands vb = analyzeBands(axes, 256, 800);
+      const uint32_t now = (uint32_t)((t + ROUND_S) * 1000);
+      if (agg.add(now, ct, vb)) {
+        const Features& f = agg.get();
+        const float work = sqrtf(f.v[F_VMID] * f.v[F_VMID] + f.v[F_VHIGH] * f.v[F_VHIGH]);
+        if (mm.update(now, f.v[F_IRMS] >= tr.model.on_amps, work, tr.model) && !fired) { fired = true; first = t; }
+      }
+    }
+    assert(fired && first > 55 && first < 70);
+  }
+  {  // a neighbour's press for 8 minutes, machine genuinely off: never a mismatch
+    World w;
+    w.rng.s ^= 5;
+    w.seg = {seg(480, 0, offLoad())};
+    for (double t = 2.0; t < 478; t += 3.7) w.shocks.push_back({t});
+    FeatureAggregator agg;
+    CtMismatch mm;
+    for (double t = 0; t + ROUND_S <= w.duration(); t += ROUND_S) {
+      uint16_t mv[800];
+      float x[256], y[256], z[256];
+      w.ct(t, mv); w.accel(t + 0.2, x, y, z);
+      const float* axes[3] = {x, y, z};
+      const CtWindow ct = ctWindow(mv, 800, w.apv, 0.15f, 120, 3050);
+      const VibBands vb = analyzeBands(axes, 256, 800);
+      const uint32_t now = (uint32_t)((t + ROUND_S) * 1000);
+      if (agg.add(now, ct, vb)) {
+        const Features& f = agg.get();
+        const float work = sqrtf(f.v[F_VMID] * f.v[F_VMID] + f.v[F_VHIGH] * f.v[F_VHIGH]);
+        assert(!mm.update(now, f.v[F_IRMS] >= tr.model.on_amps, work, tr.model));
+      }
+    }
+  }
+}
+
+// A motor-start surge (masked, so disabled) must not hide the pulses that follow it.
+static void testCycleAfterInrush() {
+  CycleCounter c;
+  uint32_t now = 0;
+  for (int i = 0; i < 3; i++) { now += 1000; c.update(now, 30.0f, false); }   // 6x surge, masked
+  int counted = 0;
+  for (int cyc = 0; cyc < 12; cyc++) {  // 5 s press: 2 s at 9.5 A, 3 s at 5 A
+    for (int s = 0; s < 5; s++) { now += 1000; counted += c.update(now, s < 2 ? 9.5f : 5.0f, true); }
+  }
+  assert(counted >= 10 && counted <= 12);
+  assert(c.lastCycleMs() >= 4900 && c.lastCycleMs() <= 5100);
+}
+
+// Wear must be judged on "closest to working", not on absolute confidence: a worn tool
+// leaves the calibrated working centroid (confidence collapses) but is still plainly working.
+static void testWearThroughTheMatrix() {
+  const Trained tr = calibrate(0);
+  assert(tr.ok);
+  FaultMatrix fm;
+  for (int i = 0; i < 1800; i++) fm.update(1000, State::ACTIVE, false, 99, feat(7.9f, 0.4f, 9, 132, 152), tr.model);
+  assert(fm.flags() == 0);
+  uint8_t fl = 0;
+  for (int i = 0; i < 1800; i++) fl = fm.update(1000, State::ACTIVE, false, 99, feat(7.9f * 1.4f, 0.5f, 12, 150, 152 * 1.4f), tr.model);
+  assert(fl & FLT_TOOL_BEARING_WEAR);
+  FaultMatrix unsure;  // the engine is not sure it is working at all: no wear verdict
+  for (int i = 0; i < 1800; i++) unsure.update(1000, State::ACTIVE, false, 99, feat(7.9f, 0.4f, 9, 132, 152), tr.model);
+  for (int i = 0; i < 3600; i++) assert(!(unsure.update(1000, State::ACTIVE, false, 40, feat(7.9f * 1.4f, 0.5f, 12, 150, 152 * 1.4f), tr.model) & FLT_TOOL_BEARING_WEAR));
+}
+
+// Every OFF -> ON is measured: surge height and how long the current takes to settle.
+static void testStartupForensics() {
+  const Trained tr = calibrate(0);
+  assert(tr.ok);
+  auto run = [&](double inrush_k, double tau, double* peak_ratio, double* ramp_s, bool* timed_out) {
+    World w;
+    w.inrush_k = (float)inrush_k;
+    w.inrush_tau = (float)tau;
+    w.seg = {seg(20, 0, offLoad()), seg(40, 1, idleLoad(), true), seg(20, 0, offLoad())};
+    StartupForensics sf;
+    const float run_a = tr.model.idle_amps;
+    int closed = 0;
+    for (double t = 0; t + ROUND_S <= w.duration(); t += ROUND_S) {
+      uint16_t mv[800];
+      w.ct(t, mv);
+      const CtWindow ct = ctWindow(mv, 800, w.apv, 0.15f, 120, 3050);
+      closed += sf.update((uint32_t)((t + ROUND_S) * 1000), ct.amps, run_a, tr.model.on_amps, tr.model.off_amps);
+    }
+    assert(closed == 1 && sf.starts() == 1);
+    *peak_ratio = sf.lastPeakA() / run_a;
+    *ramp_s = sf.lastRampMs() / 1000.0;
+    *timed_out = sf.lastTimedOut();
+  };
+  double pr, rs;
+  bool to;
+  run(6.0, 0.6, &pr, &rs, &to);   // a normal direct-on-line start
+  assert(!to && pr > 3.5 && pr < 7.0 && rs > 1.0 && rs < 3.6);
+  const double normal_ramp = rs, normal_peak = pr;
+  printf("  start-up forensics: direct start peak %.1fx running current, ramp %.1f s\n", pr, rs);
+  run(6.0, 1.8, &pr, &rs, &to);   // heavy flywheel: same surge, three times slower to run up
+  assert(!to && rs > 2.0 * normal_ramp);
+  printf("  start-up forensics: heavy flywheel ramp %.1f s\n", rs);
+  run(3.0, 0.6, &pr, &rs, &to);   // a soft start: lower surge
+  assert(!to && pr < 0.75 * normal_peak);
+  {  // a start that never settles (stuck at 3x running current) times out
+    StartupForensics sf;
+    bool closed = false;
+    for (int i = 0; i < 8; i++) sf.update(i * 520, 0.0f, 3.5f, 1.4f, 0.9f);
+    for (int i = 8; i < 60 && !closed; i++) closed = sf.update(i * 520, 10.5f, 3.5f, 1.4f, 0.9f);
+    assert(closed && sf.lastTimedOut() && sf.lastRampMs() == 15000 && sf.lastPeakA() > 10);
+  }
+  {  // a boot with the machine already running is not a start
+    StartupForensics sf;
+    for (int i = 0; i < 40; i++) assert(!sf.update(i * 520, 3.5f, 3.5f, 1.4f, 0.9f));
+    assert(sf.starts() == 0);
+  }
+}
+
+#define RUN(f) do { f(); groups++; } while (0)
+
 int main() {
-  testCtScaling();
-  testRms();
-  testInrushRejection();
-  testSpectrum();
-  testStateAndHysteresis();
-  testNoCurrentButVibrating();
-  testCalibrationMath();
-  testDetach();
-  testAnomaly();
-  testRingBuffer();
-  testDiagnose();
-  testPower();
-  puts("all core tests passed");
+  int groups = 0;
+  RUN(testCtScaling);
+  RUN(testRms);
+  RUN(testInrushRejection);
+  RUN(testSpectrum);
+  RUN(testStateAndHysteresis);
+  RUN(testNoCurrentButVibrating);
+  RUN(testCalibrationMath);
+  RUN(testDetach);
+  RUN(testAnomaly);
+  RUN(testRingBuffer);
+  RUN(testDiagnose);
+  RUN(testPower);
+  RUN(testBandSeparation);
+  RUN(testShockDoesNotMakeActive);
+  RUN(testCycleCounter);
+  RUN(testHmac);
+  RUN(testVfdHarmonics);
+  RUN(testFreeSpinVsCutting);
+  RUN(testUnseenSpeedIsFlagged);
+  RUN(testPartSwapPauses);
+  RUN(testFloorShock);
+  RUN(testInrush);
+  RUN(testImpactDetector);
+  RUN(testAttendance);
+  RUN(testFaultMatrix);
+  RUN(testWearDrift);
+  RUN(testCtMismatch);
+  RUN(testCycleAfterInrush);
+  RUN(testWearThroughTheMatrix);
+  RUN(testStartupForensics);
+  printf("all core tests passed (%d groups)\n", groups);
 }

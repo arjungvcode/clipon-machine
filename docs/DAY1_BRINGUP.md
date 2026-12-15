@@ -101,3 +101,18 @@ Then read the power factor idle and working with the power analyser and set
 | `Upload failed: -1` | server URL, firewall, or server not running |
 | DETACHED right after calibration | the magnet moved during step 1: redo all steps |
 | Reset loop | serial shows the reason; the watchdog restarts after 30 s of a stuck task |
+
+## 2.2 settings (serial `set <key> <value>`, or the setup page)
+
+| Key | Meaning |
+|---|---|
+| `server` | `http://host:8000`, or `auto` to find the server over mDNS (`_clipon._tcp`) |
+| `sign` | `on` (default): upload HMAC-signed, the key never leaves the device. `off`: send the plain key |
+| `grace` | seconds ACTIVE must be absent before the state falls to IDLE (2-600, default 30) |
+| `cycsrc` | what the part counter watches: `activity` (default), `current` (fast presses), `vibration` |
+| `cycmin`, `cycdeb`, `cycspan` | shortest cycle ms, debounce ms, smallest pulse (envelope units) |
+
+After a calibration the unit keeps six numbers per condition (mean and spread). If the dashboard
+shows low classifier confidence on a machine that runs at several spindle speeds, calibrate the
+ACTIVE step at the speed you use most and expect the others to be flagged, not guessed.
+All of this is [SIMULATED] until a unit has run it on a real machine.
